@@ -1,0 +1,514 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication
+
+from live_lyric_core.cache import DiskCache
+from live_lyric_core.config import (
+    DEFAULT_OVERLAY_STYLE,
+    ConfigManager,
+    dpapi_decrypt,
+    dpapi_encrypt,
+    normalize_overlay_style,
+)
+from live_lyric_core.controller import SingleInstanceLock
+from live_lyric_core.http_client import HttpClientManager
+from live_lyric_core.lyrics import LyricsResolver, PlaylistResolver
+from live_lyric_core.overlay import OverlayWindow, compute_fitted_font_size, resolve_available_font
+from live_lyric_core.settings_dialog import OverlaySettingsDialog
+from live_lyric_core.sync import SyncEngine
+from live_lyric_core.translator import LyricTranslator
+
+
+def _run_coro_sync(coro):
+    """소켓을 생성하는 asyncio 이벤트 루프 없이 단순 await 없는/모킹된 코루틴을 실행한다."""
+    try:
+        coro.send(None)
+    except StopIteration as exc:
+        return exc.value
+    raise AssertionError("테스트 코루틴이 완료되지 않고 중단되었습니다.")
+
+
+class TestConfigAndSecurity(unittest.TestCase):
+    def test_dpapi_roundtrip(self):
+        secret = "AIzaSyTestSecretKey12345"
+        enc = dpapi_encrypt(secret)
+        self.assertTrue(enc)
+        self.assertNotIn(secret, enc)
+        self.assertEqual(dpapi_decrypt(enc), secret)
+
+    def test_legacy_migration_removes_plaintext_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = os.path.join(tmp, "legacy_config.json")
+            new_path = os.path.join(tmp, "appdata", "config.json")
+            with open(legacy_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "window_x": 100,
+                        "window_y": 200,
+                        "foreign_mode": "orig_trans",
+                        "gemini_api_key": "plain-secret-key",
+                        "gemini_model": "gemini-3.8-flash",
+                        "song_offsets": {"artist::song": 0.6},
+                    },
+                    f,
+                )
+
+            cfg = ConfigManager(path=new_path, legacy_path=legacy_path)
+            self.assertEqual(cfg.window_x, 100)
+            self.assertEqual(cfg.window_y, 200)
+            self.assertEqual(cfg.foreign_mode, "orig_trans")
+            self.assertEqual(cfg.gemini_api_key, "plain-secret-key")
+            self.assertEqual(cfg.get_song_offset("song", "artist"), 0.6)
+
+            with open(new_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertNotIn("gemini_api_key", saved)
+            self.assertTrue(saved.get("gemini_api_key_dpapi"))
+
+            with open(legacy_path, "r", encoding="utf-8") as f:
+                sanitized_legacy = json.load(f)
+            self.assertNotIn("gemini_api_key", sanitized_legacy)
+
+            cfg2 = ConfigManager(path=new_path)
+            self.assertEqual(cfg2.gemini_api_key, "plain-secret-key")
+
+    def test_overlay_style_normalization_and_persistence(self):
+        normalized = normalize_overlay_style({
+            "current_font_size": 999,
+            "next_font_size": 2,
+            "current_color": "invalid",
+            "sub_color": "#112233",
+            "outline_width": -3,
+            "overlay_width": 5000,
+            "bg_box_enabled": True,
+            "bg_box_alpha": 10,
+            "auto_shrink": False,
+        })
+        self.assertEqual(normalized["current_font_size"], 44)
+        self.assertEqual(normalized["next_font_size"], 10)
+        self.assertEqual(normalized["current_color"], DEFAULT_OVERLAY_STYLE["current_color"])
+        self.assertEqual(normalized["sub_color"], "#112233")
+        self.assertEqual(normalized["outline_width"], 0.0)
+        self.assertEqual(normalized["overlay_width"], 2200)
+        self.assertTrue(normalized["bg_box_enabled"])
+        self.assertEqual(normalized["bg_box_alpha"], 30)
+        self.assertFalse(normalized["auto_shrink"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            cfg = ConfigManager(path=path)
+            cfg.set_overlay_style(normalized)
+            cfg2 = ConfigManager(path=path)
+            self.assertEqual(cfg2.overlay_style["sub_color"], "#112233")
+            self.assertTrue(cfg2.overlay_style["bg_box_enabled"])
+            cfg2.reset_overlay_style()
+            self.assertEqual(cfg2.overlay_style, DEFAULT_OVERLAY_STYLE)
+
+    def test_first_run_flag_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            cfg = ConfigManager(path=path)
+            self.assertTrue(cfg.is_first_run)
+            cfg.save()
+            cfg2 = ConfigManager(path=path)
+            self.assertFalse(cfg2.is_first_run)
+
+
+class TestDiskCache(unittest.TestCase):
+    def test_set_get_and_ttl_expiry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "cache.sqlite3")
+            cache = DiskCache(db_path=db_path)
+            try:
+                cache.set("lyrics", "k1", [[1.0, "첫 줄"], [3.5, "둘째 줄"]])
+                loaded = cache.get("lyrics", "k1")
+                self.assertEqual(loaded, [[1.0, "첫 줄"], [3.5, "둘째 줄"]])
+
+                with patch("live_lyric_core.cache.time.time", return_value=10**12):
+                    self.assertIsNone(cache.get("lyrics", "k1", ttl_sec=60))
+            finally:
+                cache.close()
+
+
+class TestLyricsAndPlaylist(unittest.TestCase):
+    def test_clean_metadata_and_parse_lrc_alsong_style(self):
+        resolver = LyricsResolver()
+        title, artist = resolver.clean_metadata(
+            "IU - Blueming [Official MV] (4K)",
+            "IU - Topic",
+        )
+        self.assertEqual(title, "Blueming")
+        self.assertEqual(artist, "IU")
+
+        lrc = "[00:10.00]첫째 줄\n[00:10.00]둘째 줄\n[00:16.00]셋째 줄\n"
+        parsed = resolver.parse_lrc(lrc)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0], (10.0, "첫째 줄"))
+        self.assertEqual(parsed[1][1], "둘째 줄")
+        self.assertGreater(parsed[1][0], 10.0)
+        self.assertLess(parsed[1][0], 16.0)
+        self.assertEqual(parsed[2], (16.0, "셋째 줄"))
+
+    def test_parse_description_timestamps(self):
+        resolver = LyricsResolver()
+        pl = PlaylistResolver(resolver)
+        desc = (
+            "01. 00:00 IU - Palette\n"
+            "02. 03:37 Crush - Beautiful\n"
+            "03. 07:15 Charlie Puth - Dangerously\n"
+        )
+        tracks = pl.parse_description_timestamps(desc, total_duration=600.0)
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual((tracks[0].artist, tracks[0].title, tracks[0].start_time, tracks[0].end_time), ("IU", "Palette", 0.0, 217.0))
+        self.assertEqual((tracks[2].artist, tracks[2].title, tracks[2].end_time), ("Charlie Puth", "Dangerously", 600.0))
+
+    def test_playlist_hint_and_search_query_cleaning(self):
+        self.assertTrue(PlaylistResolver.looks_like_playlist("Playlist 🌃 일단 틀어봐 | 드라이브 팝송 · 야경플리"))
+        self.assertTrue(PlaylistResolver.looks_like_playlist("감성 힙합 플레이리스트 모음"))
+        self.assertTrue(PlaylistResolver.looks_like_playlist("𝐏𝐋𝐀𝐘𝐋𝐈𝐒𝐓 작업이고 뭐고 무조건 극락 가는 팝송 🎧🔥"))
+        self.assertFalse(PlaylistResolver.looks_like_playlist("IU - Blueming"))
+        cleaned = PlaylistResolver.clean_search_query("터닝포인트뮤직 Playlist 🌃 일단 틀어봐, 창밖이 뉴욕이니까 ✌ | 드라이브 팝송 · 야경플리")
+        self.assertEqual(cleaned, "터닝포인트뮤직 Playlist 일단 틀어봐 창밖이 뉴욕이니까 드라이브 팝송 야경플리")
+        cleaned_fancy = PlaylistResolver.clean_search_query("주인장 𝐏𝐋𝐀𝐘𝐋𝐈𝐒𝐓 작업이고 뭐고 🎧🔥")
+        self.assertEqual(cleaned_fancy, "주인장 PLAYLIST 작업이고 뭐고")
+
+
+class TestTranslatorAndSync(unittest.TestCase):
+    def test_detect_language_and_romaji(self):
+        self.assertEqual(LyricTranslator.detect_language(["오늘 밤 너에게", "전하고 싶은 말"]), "ko")
+        self.assertEqual(LyricTranslator.detect_language(["夢灯籠", "君の名は希望だよ"]), "ja")
+        self.assertEqual(LyricTranslator.detect_language(["Hello darkness my old friend"]), "other")
+        self.assertEqual(LyricTranslator.romaji_to_korean("konnichiwa"), "콘니치와")
+        self.assertEqual(LyricTranslator.romaji_to_korean("kitte"), "킷테")
+
+    def test_parse_gemini_response(self):
+        raw = '```json\n[{"i": 0, "ko": "안녕", "romaji": "konnichiwa"}, {"i": 1, "ko": "세계", "romaji": "sekai"}]\n```'
+        res = LyricTranslator.parse_gemini_response(raw, 2, [0, 1], "ja")
+        self.assertIsNotNone(res)
+        trans, prons = res
+        self.assertEqual(trans, ["안녕", "세계"])
+        self.assertEqual(prons, ["콘니치와", "세카이"])
+
+        wrapped = 'Here is the translation:\n[{"i": 0, "ko": "가사"}]\nDone.'
+        res2 = LyricTranslator.parse_gemini_response(wrapped, 1, [0], "other")
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2[0], ["가사"])
+
+    def test_sync_engine_four_line_and_offset(self):
+        sync = SyncEngine()
+        sync.set_lyrics([(1.0, "Hello"), (5.0, "World")], initial_offset=0.5)
+        sync.set_annotations("other", ["안녕", "세상"], ["", ""])
+        cur, cur_sub, nxt, nxt_sub = sync.get_display_lines(0.6, foreign_mode="orig_trans")
+        self.assertEqual((cur, cur_sub, nxt, nxt_sub), ("Hello", "안녕", "World", "세상"))
+        self.assertEqual(sync.adjust_offset(0.2), 0.7)
+
+    def test_sync_engine_hides_long_intro_interlude_and_outro(self):
+        sync = SyncEngine()
+        sync.set_lyrics([(15.0, "첫 소절"), (45.0, "이절 시작")])
+
+        # 전주: 첫 가사 8초 전보다 일찍이면 숨김, 8초 이내면 다음 줄 예고
+        self.assertEqual(sync.get_display_lines(2.0), ("", "", "", ""))
+        self.assertEqual(sync.get_display_lines(9.0), ("", "", "첫 소절", ""))
+
+        # 간주(15s -> 45s): 9초 이상 경과 + 다음 가사까지 8초 초과 남았으면 완전 숨김
+        self.assertEqual(sync.get_display_lines(18.0), ("첫 소절", "", "이절 시작", ""))
+        self.assertEqual(sync.get_display_lines(26.0), ("", "", "", ""))
+        self.assertEqual(sync.get_display_lines(39.0), ("", "", "이절 시작", ""))
+
+        # 아웃트로(45s 이후 10초 이상 경과 시 숨김)
+        self.assertEqual(sync.get_display_lines(48.0), ("이절 시작", "", "", ""))
+        self.assertEqual(sync.get_display_lines(56.0), ("", "", "", ""))
+
+    def test_gemini_model_fallback_and_ignores_google_fallback_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = DiskCache(db_path=os.path.join(tmp, "cache.sqlite3"))
+            try:
+                # 이전에 잘못 저장된 Google(폴백) 캐시가 있어도 무시하고 Gemini 재시도해야 함
+                cache.set(
+                    "translations",
+                    "song_k::gemini:gemini-3.8-flash",
+                    {
+                        "lang": "other",
+                        "translations": ["기계번역"],
+                        "pronunciations": [""],
+                        "engine": "Google(폴백)",
+                    },
+                )
+                fake_http = MagicMock()
+                fake_http.get_session.return_value = MagicMock()
+                translator = LyricTranslator(http_client=fake_http, disk_cache=cache)
+
+                called_models = []
+
+                async def _fake_post(session, model, api_key, payload, timeout_sec=14.0):
+                    called_models.append(model)
+                    if model == "gemini-3.8-flash":
+                        return None, True
+                    return {
+                        "candidates": [{"content": {"parts": [{"text": '[{"i": 0, "ko": "네온 불빛 아래"}]'}]}}]
+                    }, False
+
+                with patch.object(translator, "_post_gemini", side_effect=_fake_post):
+                    lang, trans, prons, engine = _run_coro_sync(
+                        translator.translate_lyrics(
+                            "song_k",
+                            ["Under the neon lights"],
+                            api_key="test-key",
+                            model="gemini-3.8-flash",
+                        )
+                    )
+                self.assertEqual(lang, "other")
+                self.assertEqual(trans, ["네온 불빛 아래"])
+                self.assertEqual(called_models, ["gemini-3.8-flash", "gemini-3.1-flash-lite"])
+                self.assertIn("gemini-3.1-flash-lite 폴백", engine)
+            finally:
+                cache.close()
+
+    def test_kpop_heavy_english_and_korean_line_skip(self):
+        # 영어 글자가 80%를 넘더라도 가사 줄의 25% 이상이 한국어면 한국어 곡으로 판별
+        kpop_lines = [
+            "We go up high into the sky tonight baby",
+            "Yeah dancing under the bright neon lights",
+            "Can you feel the rhythm inside my heart right now",
+            "오늘 밤 너와 나",
+            "끝없이 달려가",
+        ]
+        self.assertEqual(LyricTranslator.detect_language(kpop_lines), "ko")
+
+        # 외국어 곡이라도 한국어 줄은 번역 대상에서 제외
+        self.assertTrue(LyricTranslator._is_korean_line("오늘 밤 우리 둘이"))
+        self.assertFalse(LyricTranslator._is_korean_line("Under the neon lights"))
+
+        translator = LyricTranslator()
+        called_payloads = []
+
+        async def _fake_gemini(lines, indices, lang, api_key, model):
+            called_payloads.append(indices)
+            trans = [""] * len(lines)
+            for idx in indices:
+                trans[idx] = "네온 불빛 아래"
+            return trans, [""] * len(lines), model
+
+        with patch.object(translator, "_translate_with_gemini", side_effect=_fake_gemini):
+            lang, trans, _, _ = _run_coro_sync(
+                translator.translate_lyrics(
+                    "mixed_song",
+                    [
+                        "Under the neon lights",
+                        "Dancing through the midnight sky",
+                        "Feel the beat inside",
+                        "Never let you go tonight",
+                        "오늘 밤 우리 둘이",
+                    ],
+                    api_key="test-key",
+                    model="gemini-3.1-flash-lite",
+                )
+            )
+        self.assertEqual(lang, "other")
+        self.assertEqual(called_payloads, [[0, 1, 2, 3]])
+        self.assertEqual(trans, ["네온 불빛 아래", "네온 불빛 아래", "네온 불빛 아래", "네온 불빛 아래", ""])
+
+    def test_sync_engine_scroll_window_and_interlude(self):
+        sync = SyncEngine()
+        sync.set_lyrics([
+            (10.0, "첫 줄"),
+            (14.0, "둘째 줄"),
+            (18.0, "셋째 줄"),
+            (48.0, "긴 간주 뒤"),
+        ])
+        # 전주 임박
+        pre = sync.get_scroll_window(4.0)
+        self.assertIsNotNone(pre)
+        self.assertAlmostEqual(pre["focus_pos"], -0.85)
+        self.assertEqual(pre["items"][0][0], 0)
+
+        # 가창 중 (과거·현재·미래 모두 포함)
+        mid = sync.get_scroll_window(15.0)
+        self.assertIsNotNone(mid)
+        self.assertEqual(mid["focus_pos"], 1.0)
+        self.assertEqual([it[0] for it in mid["items"]], [0, 1, 2, 3])
+
+        # 긴 간주 중 숨김 후 끝 무렵 다음 줄 예고만 복원
+        self.assertIsNone(sync.get_scroll_window(30.0))
+        near_next = sync.get_scroll_window(42.0)
+        self.assertIsNotNone(near_next)
+        self.assertEqual([it[0] for it in near_next["items"]], [3])
+
+
+class TestOverlayAndSettingsUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_auto_shrink_reduces_font_size(self):
+        short_sz = compute_fitted_font_size("짧은 가사", 800, "Malgun Gothic", 24, True)
+        long_sz = compute_fitted_font_size("아주 긴 외국어 가사가 한 줄에 표시될 때 폭을 초과하는 경우입니다" * 2, 320, "Malgun Gothic", 24, True)
+        self.assertEqual(short_sz, 24)
+        self.assertLess(long_sz, 24)
+        self.assertGreaterEqual(long_sz, 9)
+
+    def test_font_fallback_when_preferred_missing(self):
+        resolved = resolve_available_font(
+            "Noto Sans KR",
+            available_families=["Arial", "Malgun Gothic", "Segoe UI"],
+        )
+        self.assertEqual(resolved, "Malgun Gothic")
+        exact = resolve_available_font(
+            "Noto Sans KR",
+            available_families=["Noto Sans KR", "Malgun Gothic"],
+        )
+        self.assertEqual(exact, "Noto Sans KR")
+
+    def test_lock_toggle_invokes_callback(self):
+        states = []
+        win = OverlayWindow(on_lock_changed=states.append)
+        try:
+            win.toggle_lock()
+            win.toggle_lock()
+            self.assertEqual(states, [False, True])
+        finally:
+            win.close()
+
+    def test_top_edge_four_line_mode_does_not_drift_down(self):
+        # 상단 가장자리(y=3) 배치 시 4줄 <-> 2줄 전환을 여러 번 반복해도 위치가 내려가지 않아야 함
+        win_top = OverlayWindow(initial_pos=(406, 3))
+        try:
+            for _ in range(10):
+                win_top.set_four_line_mode(True)
+                self.assertEqual(win_top.y(), 3)
+                win_top.set_four_line_mode(False)
+                self.assertEqual(win_top.y(), 3)
+                self.assertEqual(win_top._base_y(), 3)
+        finally:
+            win_top.close()
+
+        # 하단 배치 시에도 4줄 <-> 2줄 반복 후 정확히 원래 2줄 기준 y로 복귀해야 함
+        win_low = OverlayWindow(initial_pos=(406, 500))
+        try:
+            for _ in range(10):
+                win_low.set_four_line_mode(True)
+                self.assertLess(win_low.y(), 500)
+                win_low.set_four_line_mode(False)
+                self.assertEqual(win_low.y(), 500)
+                self.assertEqual(win_low._base_y(), 500)
+        finally:
+            win_low.close()
+
+    def test_persistent_badge_and_toast_restoration(self):
+        win = OverlayWindow()
+        try:
+            win.set_persistent_badge("번역 중...")
+            self.assertEqual(win.status_badge.text(), "번역 중...")
+
+            win.show_toast("싱크 오프셋: +0.2초", duration_ms=100)
+            self.assertEqual(win.status_badge.text(), "싱크 오프셋: +0.2초")
+
+            win._on_toast_timeout()
+            self.assertEqual(win.status_badge.text(), "번역 중...")
+
+            win.clear_persistent_badge("번역 중...")
+            self.assertEqual(win.status_badge.text(), "")
+        finally:
+            win.close()
+
+    def test_settings_dialog_preview_and_cancel_reverts(self):
+        previewed = []
+        saved = []
+        cancelled = []
+        dlg = OverlaySettingsDialog(
+            current_style=DEFAULT_OVERLAY_STYLE,
+            on_preview=previewed.append,
+            on_save=saved.append,
+            on_cancel=cancelled.append,
+        )
+        try:
+            dlg.cur_size_spin.setValue(30)
+            dlg.bg_box_chk.setChecked(True)
+            simple_idx = dlg.display_style_combo.findData("simple")
+            dlg.display_style_combo.setCurrentIndex(simple_idx)
+            self.assertTrue(previewed)
+            self.assertEqual(previewed[-1]["current_font_size"], 30)
+            self.assertTrue(previewed[-1]["bg_box_enabled"])
+            self.assertEqual(previewed[-1]["display_style"], "simple")
+
+            dlg._reject_and_revert()
+            self.assertEqual(len(saved), 0)
+            self.assertEqual(len(cancelled), 1)
+            self.assertEqual(cancelled[0]["current_font_size"], DEFAULT_OVERLAY_STYLE["current_font_size"])
+            self.assertEqual(cancelled[0]["display_style"], DEFAULT_OVERLAY_STYLE["display_style"])
+        finally:
+            dlg.close()
+
+    def test_scroll_mode_canvas_animation_and_snap(self):
+        win = OverlayWindow(style_settings={**DEFAULT_OVERLAY_STYLE, "display_style": "scroll"})
+        try:
+            self.assertTrue(win.scroll_canvas.isVisible())
+            self.assertFalse(win._simple_container.isVisible())
+
+            state1 = {"focus_pos": 1.0, "next_gap": 4.0, "items": [(0, "과거", ""), (1, "현재", ""), (2, "미래", "")]}
+            win.set_scroll_lyrics(state1, four_line=False)
+            self.assertEqual(win.scroll_canvas._visual_pos, 1.0)
+            self.assertTrue(win._has_visible_content())
+
+            # 한 줄 전진 시 애니메이션 시작 및 실제 렌더링 경로 검증
+            state2 = {"focus_pos": 2.0, "next_gap": 4.0, "items": [(0, "과거", ""), (1, "과거2", ""), (2, "현재", ""), (3, "미래", "")]}
+            win.set_scroll_lyrics(state2, four_line=False)
+            self.assertTrue(win.scroll_canvas._anim_timer.isActive())
+            self.assertEqual(win.scroll_canvas._anim_target_pos, 2.0)
+            win.scroll_canvas._on_anim_tick()
+            pix = win.scroll_canvas.grab()
+            self.assertFalse(pix.isNull())
+
+            # 여러 줄 Seek 점프 시 즉시 스냅
+            state_jump = {"focus_pos": 10.0, "next_gap": 4.0, "items": [(9, "a", ""), (10, "b", ""), (11, "c", "")]}
+            win.set_scroll_lyrics(state_jump, four_line=False)
+            self.assertFalse(win.scroll_canvas._anim_timer.isActive())
+            self.assertEqual(win.scroll_canvas._visual_pos, 10.0)
+
+            win.set_scroll_lyrics(None, four_line=False)
+            self.assertFalse(win.scroll_canvas.has_content())
+        finally:
+            win.close()
+
+
+class TestRuntimeSafety(unittest.TestCase):
+    def test_single_instance_mutex(self):
+        name = "Local\\LiveLyricUnitTestMutex_456ba7e7"
+        lock1 = SingleInstanceLock(name)
+        lock2 = SingleInstanceLock(name)
+        self.assertTrue(lock1.acquire())
+        self.assertFalse(lock2.acquire())
+        lock1.release()
+        self.assertTrue(lock2.acquire())
+        lock2.release()
+
+    def test_http_client_lifecycle(self):
+        fake_session = MagicMock()
+        fake_session.closed = False
+
+        async def _fake_close():
+            fake_session.closed = True
+
+        fake_session.close = AsyncMock(side_effect=_fake_close)
+
+        with patch("live_lyric_core.http_client.aiohttp.TCPConnector", return_value=MagicMock()), patch(
+            "live_lyric_core.http_client.aiohttp.ClientSession", return_value=fake_session
+        ):
+            mgr = HttpClientManager()
+            s1 = mgr.get_session()
+            s2 = mgr.get_session()
+            self.assertIs(s1, s2)
+            self.assertFalse(s1.closed)
+            _run_coro_sync(mgr.close())
+            self.assertTrue(s1.closed)
+
+
+if __name__ == "__main__":
+    unittest.main()
