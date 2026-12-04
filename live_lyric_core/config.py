@@ -4,6 +4,7 @@ import ctypes.wintypes
 import json
 import logging
 import os
+import sys
 from logging.handlers import RotatingFileHandler
 from typing import Optional
 
@@ -198,7 +199,10 @@ class ConfigManager:
         self._logger = logging.getLogger("live_lyric.config")
         if path is None:
             self.path = os.path.join(get_app_data_dir(), "config.json")
-            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if getattr(sys, "frozen", False):
+                project_root = os.path.dirname(os.path.abspath(sys.executable))
+            else:
+                project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             self._legacy_path = legacy_path or os.path.join(project_root, "config.json")
         else:
             self.path = path
