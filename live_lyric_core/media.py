@@ -1,4 +1,6 @@
 import logging
+import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -9,6 +11,50 @@ from winrt.windows.media.control import (
 )
 
 from .models import TrackInfo
+
+_BROWSER_TOKENS = (
+    "chrome",
+    "msedge",
+    "firefox",
+    "whale",
+    "brave",
+    "opera",
+    "vivaldi",
+    "chromium",
+    "arc",
+    "iexplore",
+    "308046b0af4a39cb",  # Firefox Windows AUMID
+)
+
+_MUSIC_TITLE_HINT_RE = re.compile(
+    r"(?i)\b(?:playlist|mix|medley|ost|mv|m/v|lyrics|official|audio|music|live|cover|ver\.?)\b"
+    r"|플레이리스트|플리|모음집|모음|메들리|노동요|노래|가사|뮤비|라이브|커버|팝송"
+)
+
+
+def is_browser_app(app_id: str) -> bool:
+    """일반 웹 브라우저 세션인지 판별한다 (YouTube Music 등 PWA 프록시는 제외)."""
+    raw = (app_id or "").strip()
+    if not raw:
+        return False
+    if "\\" in raw or "/" in raw:
+        raw = os.path.basename(raw.replace("/", "\\"))
+    norm = raw.lower()
+    if "proxy" in norm or "youtubemusic" in norm or "youtube music" in norm:
+        return False
+    stem = norm[:-4] if norm.endswith(".exe") else norm
+    return any(tok == stem or tok in norm for tok in _BROWSER_TOKENS)
+
+
+def should_ignore_browser_non_music(app_id: str, title: str, artist: str) -> bool:
+    """일반 브라우저에서 아티스트(채널명)가 비어 있고 음악·플리 힌트도 없는 동영상은 무시한다."""
+    if (artist or "").strip():
+        return False
+    if not is_browser_app(app_id):
+        return False
+    if _MUSIC_TITLE_HINT_RE.search(title or ""):
+        return False
+    return True
 
 
 class SMTCWatcher:
@@ -160,13 +206,22 @@ class SMTCWatcher:
                 self._bind_session(None)
                 return None
 
-            self._bind_session(session)
+            try:
+                app_id = session.source_app_user_model_id or ""
+            except Exception:
+                app_id = ""
 
             media_props = await session.try_get_media_properties_async()
             title = (media_props.title or "").strip()
             artist = (media_props.artist or "").strip()
             if not title:
                 return None
+
+            if should_ignore_browser_non_music(app_id, title, artist):
+                self._bind_session(None)
+                return None
+
+            self._bind_session(session)
 
             current_key = f"{artist.lower()}::{title.lower()}"
             track_changed = current_key != self._last_track_key

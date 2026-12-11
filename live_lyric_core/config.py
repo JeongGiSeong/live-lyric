@@ -220,7 +220,7 @@ class ConfigManager:
         self.gemini_model: str = "gemini-3.1-flash-lite"
         self.song_offsets: dict[str, float] = {}
         self.overlay_style: dict = dict(DEFAULT_OVERLAY_STYLE)
-        self.youtube_bridge_only: bool = True
+        self.youtube_bridge_only: bool = False
         self.detection_paused: bool = False
         self.is_first_run: bool = False
         self.load()

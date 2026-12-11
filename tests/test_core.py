@@ -21,6 +21,7 @@ from live_lyric_core.controller import SingleInstanceLock
 from live_lyric_core.http_client import HttpClientManager
 from live_lyric_core.log_dialog import LogViewerDialog
 from live_lyric_core.lyrics import LyricsResolver, PlaylistResolver
+from live_lyric_core.media import is_browser_app, should_ignore_browser_non_music
 from live_lyric_core.overlay import OverlayWindow, compute_fitted_font_size, resolve_available_font
 from live_lyric_core.settings_dialog import OverlaySettingsDialog
 from live_lyric_core.sync import SyncEngine
@@ -125,13 +126,13 @@ class TestConfigAndSecurity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "config.json")
             cfg = ConfigManager(path=path)
-            self.assertTrue(cfg.youtube_bridge_only)
+            self.assertFalse(cfg.youtube_bridge_only)
             self.assertFalse(cfg.detection_paused)
-            cfg.set_youtube_bridge_only(False)
+            cfg.set_youtube_bridge_only(True)
             cfg.set_detection_paused(True)
 
             cfg2 = ConfigManager(path=path)
-            self.assertFalse(cfg2.youtube_bridge_only)
+            self.assertTrue(cfg2.youtube_bridge_only)
             self.assertTrue(cfg2.detection_paused)
 
 
@@ -180,6 +181,24 @@ class TestYouTubeBridge(unittest.TestCase):
 
         # 만료 시간(12초) 초과 시 None 반환
         self.assertIsNone(bridge.get_current_track(now_mono=120.0))
+
+    def test_embedded_userscript_and_browser_non_music_filter(self):
+        bridge = YouTubeBridgeServer(host="127.0.0.1", port=27272)
+        code = bridge.get_userscript_code()
+        self.assertIn("// ==UserScript==", code)
+        self.assertIn("http://127.0.0.1:27272/media", code)
+        self.assertEqual(bridge.install_url, "http://127.0.0.1:27272/live_lyric_youtube.user.js")
+
+        # 일반 브라우저의 아티스트 없는 드라마/다시보기 영상은 무시
+        self.assertTrue(is_browser_app("firefox.exe"))
+        self.assertFalse(is_browser_app("Spotify.exe"))
+        self.assertTrue(should_ignore_browser_non_music("firefox.exe", "메리 베리 러브 다시보기 - 후후티비", ""))
+        # 채널명(아티스트)이 있으면 허용
+        self.assertFalse(should_ignore_browser_non_music("firefox.exe", "[Playlist] 3초만 들어도 알걸", "차가운 국물"))
+        # 아티스트가 비어 있어도 음악/플리 힌트가 있으면 예외 허용
+        self.assertFalse(should_ignore_browser_non_music("firefox.exe", "[Playlist] 드라이브 노래 모음", ""))
+        # 음악 전용 앱은 아티스트가 비어 있어도 무시하지 않음
+        self.assertFalse(should_ignore_browser_non_music("Spotify.exe", "Unknown Track", ""))
 
 
 class TestDiskCache(unittest.TestCase):
@@ -275,6 +294,58 @@ class TestLyricsAndPlaylist(unittest.TestCase):
         self.assertEqual(called_urls, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
         self.assertEqual(len(tracks), 2)
         self.assertEqual((tracks[0].artist, tracks[0].title), ("IU", "Palette"))
+
+    def test_playlist_candidate_validation_rejects_mismatched_videos(self):
+        ok_bad, _ = PlaylistResolver._is_candidate_match(
+            "메리 베리 러브 다시보기 - 후후티비",
+            "",
+            2820.0,
+            "새벽 감성 인디 모음집 Playlist",
+            3600.0,
+        )
+        self.assertFalse(ok_bad)
+
+        ok_good, _ = PlaylistResolver._is_candidate_match(
+            "[Playlist] 3초만 들어도 알걸",
+            "차가운 국물",
+            10185.5,
+            "차가운 국물 [Playlist] 3초만 들어도 알걸",
+            10186.0,
+        )
+        self.assertTrue(ok_good)
+
+    def test_prefers_hangul_lyrics_over_romanized_and_refreshes_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = DiskCache(db_path=os.path.join(tmp, "cache.sqlite3"))
+            try:
+                # 이전에 로마자 가사가 잘못 캐시된 상황을 시뮬레이션
+                cache.set(
+                    "lyrics",
+                    "선미::가시나::180",
+                    [[10.0, "eojjae galsurok na yakhajana"]],
+                )
+                fake_http = MagicMock()
+                fake_http.get_session.return_value = MagicMock()
+                resolver = LyricsResolver(http_client=fake_http, disk_cache=cache)
+
+                romanized = [(10.0, "eojjae galsurok na yakhajana")]
+                korean = [(10.0, "어째 갈수록 나만 약해지잖아")]
+
+                async def _fake_query(session, queries, duration, prefer_hangul=False):
+                    self.assertTrue(prefer_hangul)
+                    return [
+                        (resolver._score_candidate(romanized, 180.2, duration, 0), romanized),
+                        (resolver._score_candidate(korean, 182.0, duration, 1), korean),
+                    ]
+
+                with patch.object(resolver, "_query_candidates", side_effect=_fake_query):
+                    res = _run_coro_sync(resolver.fetch_lyrics("가시나", "선미", 180.0))
+
+                self.assertEqual(res, korean)
+                # 디스크 캐시도 한글 원문으로 덮어쓰기 되었는지 확인
+                self.assertEqual(cache.get("lyrics", "선미::가시나::180"), [[10.0, "어째 갈수록 나만 약해지잖아"]])
+            finally:
+                cache.close()
 
 
 class TestTranslatorAndSync(unittest.TestCase):

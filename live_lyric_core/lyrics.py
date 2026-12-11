@@ -102,13 +102,53 @@ class LyricsResolver:
 
         return result
 
+    @staticmethod
+    def _has_hangul(text: str) -> bool:
+        return any("\uac00" <= ch <= "\ud7a3" for ch in (text or ""))
+
+    @staticmethod
+    def _lyrics_have_hangul(parsed: List[Tuple[float, str]]) -> bool:
+        hangul_chars = 0
+        for _, line in parsed:
+            for ch in line:
+                if "\uac00" <= ch <= "\ud7a3":
+                    hangul_chars += 1
+                    if hangul_chars >= 3:
+                        return True
+        return False
+
+    @classmethod
+    def _score_candidate(
+        cls,
+        parsed: List[Tuple[float, str]],
+        item_dur,
+        duration: float,
+        idx: int,
+    ) -> Tuple[int, float, int]:
+        """후보 가사 정렬 키를 계산한다. 합리적 길이 오차 내에서는 한글 원문 가사를 로마자보다 우선한다."""
+        has_ko = cls._lyrics_have_hangul(parsed)
+        has_dur = duration > 0 and isinstance(item_dur, (int, float)) and item_dur > 0
+        dur_diff = abs(float(item_dur) - duration) if has_dur else (10000.0 + idx)
+        reasonable_dur = (duration <= 0) or (has_dur and dur_diff <= 15.0)
+
+        if has_ko and reasonable_dur:
+            tier = 0
+        elif (not has_ko) and reasonable_dur:
+            tier = 1
+        elif has_ko:
+            tier = 2
+        else:
+            tier = 3
+        return (tier, dur_diff, idx)
+
     async def _query_candidates(
         self,
         session: aiohttp.ClientSession,
         queries: List[dict],
         duration: float,
-    ) -> List[Tuple[float, List[Tuple[float, str]]]]:
-        candidates: List[Tuple[float, List[Tuple[float, str]]]] = []
+        prefer_hangul: bool = False,
+    ) -> List[Tuple[Tuple[int, float, int], List[Tuple[float, str]]]]:
+        candidates: List[Tuple[Tuple[int, float, int], List[Tuple[float, str]]]] = []
         for params in queries:
             try:
                 async with session.get(
@@ -120,7 +160,8 @@ class LyricsResolver:
                     if resp.status != 200:
                         continue
                     data = await resp.json()
-                    found_exact = False
+                    found_exact_any = False
+                    found_exact_ko = False
                     for idx, item in enumerate(data):
                         synced = item.get("syncedLyrics")
                         if not synced:
@@ -129,16 +170,21 @@ class LyricsResolver:
                         if not parsed:
                             continue
                         item_dur = item.get("duration")
-                        if duration > 0 and isinstance(item_dur, (int, float)) and item_dur > 0:
-                            score = abs(float(item_dur) - duration)
-                            if score <= 5.0:
-                                found_exact = True
-                        else:
-                            score = 10000.0 + idx
-                        candidates.append((score, parsed))
-                    # 길이 정보가 없거나 5초 이내의 정확한 매칭을 찾았을 때만 조기 종료
-                    if candidates and (duration <= 0 or found_exact):
-                        break
+                        score_key = self._score_candidate(parsed, item_dur, duration, idx)
+                        tier, dur_diff, _ = score_key
+                        is_exact = (duration <= 0) or (dur_diff <= 5.0)
+                        if is_exact:
+                            found_exact_any = True
+                            if tier == 0:
+                                found_exact_ko = True
+                        candidates.append((score_key, parsed))
+                    # 한글 곡은 한글 원문 정확 매칭을 찾았을 때만 조기 종료, 아니면 나머지 쿼리까지 탐색
+                    if candidates:
+                        if prefer_hangul:
+                            if found_exact_ko:
+                                break
+                        elif duration <= 0 or found_exact_any:
+                            break
             except Exception as e:
                 self._logger.debug("LRCLIB 쿼리 실패(%s): %s", params, e)
                 continue
@@ -146,15 +192,22 @@ class LyricsResolver:
 
     async def fetch_lyrics(self, title: str, artist: str, duration: float = 0.0) -> List[Tuple[float, str]]:
         cache_key = f"{artist.lower()}::{title.lower()}::{int(round(duration))}"
+        prefer_hangul = self._has_hangul(title) or self._has_hangul(artist)
+
         if cache_key in self._memory_cache:
             return self._memory_cache[cache_key]
 
+        cached_fallback: List[Tuple[float, str]] = []
         if self._disk_cache is not None:
             cached = self._disk_cache.get("lyrics", cache_key)
             if isinstance(cached, list) and cached:
                 parsed_cached = [(float(ts), str(txt)) for ts, txt in cached]
-                self._memory_cache[cache_key] = parsed_cached
-                return parsed_cached
+                # 한글 곡인데 로마자 가사가 캐시돼 있으면 재조회해 한글 원문으로 교체 시도
+                if prefer_hangul and not self._lyrics_have_hangul(parsed_cached):
+                    cached_fallback = parsed_cached
+                else:
+                    self._memory_cache[cache_key] = parsed_cached
+                    return parsed_cached
 
         c_title, c_artist = self.clean_metadata(title, artist)
         short_title = re.sub(r"\(.*?\)", "", c_title).strip()
@@ -172,15 +225,17 @@ class LyricsResolver:
 
         if self._http_client is not None:
             session = self._http_client.get_session()
-            candidates = await self._query_candidates(session, queries, duration)
+            candidates = await self._query_candidates(session, queries, duration, prefer_hangul=prefer_hangul)
         else:
             async with aiohttp.ClientSession(headers=self.HEADERS) as session:
-                candidates = await self._query_candidates(session, queries, duration)
+                candidates = await self._query_candidates(session, queries, duration, prefer_hangul=prefer_hangul)
 
         parsed_best: List[Tuple[float, str]] = []
         if candidates:
             candidates.sort(key=lambda x: x[0])
             parsed_best = candidates[0][1]
+        elif cached_fallback:
+            parsed_best = cached_fallback
 
         self._memory_cache[cache_key] = parsed_best
         if parsed_best and self._disk_cache is not None:
@@ -297,6 +352,46 @@ class PlaylistResolver:
             return f"https://www.youtube.com/watch?v={m.group(1)}"
         return ""
 
+    @classmethod
+    def _is_candidate_match(
+        cls,
+        query_title: str,
+        query_artist: str,
+        target_duration: float,
+        cand_title: str,
+        cand_duration,
+    ) -> Tuple[bool, float]:
+        """유튜브 검색 후보가 원본 영상의 길이·제목과 부합하는지 검증한다."""
+        diff = 99999.0
+        if target_duration > 0 and isinstance(cand_duration, (int, float)) and cand_duration > 0:
+            diff = abs(float(cand_duration) - target_duration)
+            max_allowed = max(60.0, target_duration * 0.20)
+            if diff > max_allowed:
+                return False, diff
+
+        c_clean = cls.clean_search_query(cand_title or "").lower()
+        q_raw = f"{query_artist} {query_title}".strip() if query_artist else query_title
+        q_clean = cls.clean_search_query(q_raw).lower()
+        t_clean = cls.clean_search_query(query_title).lower()
+
+        if not c_clean or not q_clean:
+            return False, diff
+
+        if t_clean in c_clean or c_clean in q_clean:
+            return True, diff
+
+        q_tokens = [tok for tok in q_clean.split() if len(tok) >= 2]
+        c_tokens = [tok for tok in c_clean.split() if len(tok) >= 2]
+        if not q_tokens or not c_tokens:
+            return False, diff
+
+        matched = sum(1 for qt in q_tokens if any(qt in ct or ct in qt for ct in c_tokens))
+        min_required = 1 if len(q_tokens) <= 2 else max(2, len(q_tokens) // 3)
+        if matched < min_required:
+            return False, diff
+
+        return True, diff
+
     def _fetch_chapters_sync(
         self,
         title: str,
@@ -337,22 +432,28 @@ class PlaylistResolver:
             if not entries:
                 return []
 
-            best_entry = entries[0]
-            if duration > 0:
-                scored = []
-                for idx, entry in enumerate(entries):
-                    e_dur = entry.get("duration")
-                    diff = abs(float(e_dur) - duration) if isinstance(e_dur, (int, float)) and e_dur > 0 else 99999.0 + idx
-                    scored.append((diff, entry))
-                scored.sort(key=lambda x: x[0])
-                best_entry = scored[0][1]
-            elif self.looks_like_playlist(title):
+            valid_scored = []
+            for idx, entry in enumerate(entries):
+                e_title = entry.get("title") or ""
+                e_dur = entry.get("duration")
+                ok, diff = self._is_candidate_match(title, artist, duration, e_title, e_dur)
+                if ok:
+                    score = diff if duration > 0 and isinstance(e_dur, (int, float)) and e_dur > 0 else 99999.0 + idx
+                    valid_scored.append((score, entry))
+
+            if not valid_scored:
+                self._logger.debug("유튜브 검색 결과 중 길이/제목이 일치하는 모음집 후보 없음: %s", title)
+                return []
+
+            valid_scored.sort(key=lambda x: x[0])
+            if duration <= 0 and self.looks_like_playlist(title):
                 long_entries = [
-                    e for e in entries
-                    if isinstance(e.get("duration"), (int, float)) and float(e["duration"]) >= 240.0
+                    entry for _, entry in valid_scored
+                    if isinstance(entry.get("duration"), (int, float)) and float(entry["duration"]) >= 240.0
                 ]
-                if long_entries:
-                    best_entry = long_entries[0]
+                best_entry = long_entries[0] if long_entries else valid_scored[0][1]
+            else:
+                best_entry = valid_scored[0][1]
 
             target_url = best_entry.get("url") or best_entry.get("id") or ""
             if not target_url:
@@ -377,6 +478,16 @@ class PlaylistResolver:
             return []
 
         total_dur = float(info.get("duration") or duration or 0.0)
+        if not direct_url:
+            ok_detail, _ = self._is_candidate_match(
+                title,
+                artist,
+                duration,
+                info.get("title") or "",
+                total_dur,
+            )
+            if not ok_detail:
+                return []
         chapters = info.get("chapters") or []
         if chapters:
             parsed = self.parse_chapters(chapters, total_dur)

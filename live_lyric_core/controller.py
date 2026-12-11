@@ -4,6 +4,7 @@ import ctypes
 import logging
 import sys
 import time
+import webbrowser
 from typing import List, Optional, Tuple
 
 import qasync
@@ -219,17 +220,21 @@ class LiveLyricApp:
         act_rec.triggered.connect(self._request_manual_audio_recognition)
         menu.addAction(act_rec)
 
+        self._act_pause_detection = QAction("일시 중지", menu)
+        self._act_pause_detection.setCheckable(True)
+        self._act_pause_detection.setChecked(self.config.detection_paused)
+        self._act_pause_detection.triggered.connect(self._toggle_detection_paused)
+        menu.addAction(self._act_pause_detection)
+
         self._act_youtube_only = QAction("유튜브 연동만 감지", menu)
         self._act_youtube_only.setCheckable(True)
         self._act_youtube_only.setChecked(self.config.youtube_bridge_only)
         self._act_youtube_only.triggered.connect(self._toggle_youtube_bridge_only)
         menu.addAction(self._act_youtube_only)
 
-        self._act_pause_detection = QAction("가사 감지 일시 중지", menu)
-        self._act_pause_detection.setCheckable(True)
-        self._act_pause_detection.setChecked(self.config.detection_paused)
-        self._act_pause_detection.triggered.connect(self._toggle_detection_paused)
-        menu.addAction(self._act_pause_detection)
+        act_install_script = QAction("유튜브 연동 스크립트 설치...", menu)
+        act_install_script.triggered.connect(self._open_userscript_install)
+        menu.addAction(act_install_script)
 
         act_settings = QAction("오버레이 스타일 설정...", menu)
         act_settings.triggered.connect(self._open_settings_dialog)
@@ -583,10 +588,18 @@ class LiveLyricApp:
         self.config.set_detection_paused(paused)
         if paused:
             self._reset_active_track_state()
-            self.overlay.show_toast("가사 감지 일시 중지됨")
+            self.overlay.show_toast("일시 중지됨")
         else:
             self._active_track_key = ""
-            self.overlay.show_toast("가사 감지 재개됨")
+            self.overlay.show_toast("일시 중지 해제됨")
+
+    def _open_userscript_install(self):
+        url = self.bridge.install_url
+        try:
+            webbrowser.open(url)
+            self.overlay.show_toast("브라우저에서 스크립트 설치 페이지를 열었습니다", duration_ms=3000)
+        except Exception:
+            self.overlay.show_toast(f"설치 주소: {url}", duration_ms=4000)
 
     async def _get_active_track(self) -> Optional[TrackInfo]:
         bridge_track = self.bridge.get_current_track()
@@ -945,7 +958,7 @@ class LiveLyricApp:
                         self._reset_active_track_state()
                     elif not self._should_show_sample_lyrics():
                         self._clear_overlay_lyrics(four_line=False)
-                    self._update_tray_tooltip("감지 일시 중지")
+                    self._update_tray_tooltip("일시 중지")
                     await asyncio.sleep(0.3)
                     continue
 
