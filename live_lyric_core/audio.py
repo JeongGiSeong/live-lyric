@@ -18,8 +18,26 @@ class AudioRecognizer:
     SAMPLE_RATE = 44100
     CAPTURE_SECONDS = 6.0
 
+    SHAZAM_LOCALES = (
+        ("ko-KR", "KR"),
+        ("ja-JP", "JP"),
+    )
+
     def __init__(self):
         self._logger = logging.getLogger("live_lyric.audio")
+
+    @staticmethod
+    def _normalize_mono(mono: np.ndarray) -> Optional[np.ndarray]:
+        """작은 볼륨으로 재생된 오디오의 피크 진폭을 보정해 핑거프린트 인식률을 높인다."""
+        if mono is None or len(mono) == 0:
+            return None
+        peak = float(np.max(np.abs(mono)))
+        if peak < 1e-4:
+            return None
+        if peak < 0.85:
+            gain = min(15.0, 0.85 / peak)
+            mono = np.clip(mono * gain, -1.0, 1.0)
+        return mono
 
     def _record_loopback_wav_sync(self, duration_sec: float = CAPTURE_SECONDS) -> Optional[bytes]:
         import soundcard as sc
@@ -45,7 +63,8 @@ class AudioRecognizer:
             return None
 
         mono = data.mean(axis=1) if data.ndim > 1 else data
-        if float(np.max(np.abs(mono))) < 1e-4:
+        mono = self._normalize_mono(mono)
+        if mono is None:
             return None
 
         pcm16 = np.clip(mono * 32767.0, -32768, 32767).astype(np.int16)
@@ -57,23 +76,39 @@ class AudioRecognizer:
             wf.writeframes(pcm16.tobytes())
         return buf.getvalue()
 
-    async def recognize_current_audio(self, duration_sec: float = CAPTURE_SECONDS) -> Optional[AudioMatch]:
-        capture_start = time.monotonic()
-        wav_bytes = await asyncio.to_thread(self._record_loopback_wav_sync, duration_sec)
-        if not wav_bytes:
-            return None
-
-        shazam = Shazam(language="ko-KR", endpoint_country="KR")
+    async def _recognize_with_locale(self, wav_bytes: bytes, language: str, country: str) -> Optional[dict]:
+        shazam = Shazam(language=language, endpoint_country=country)
         try:
             result = await shazam.recognize(wav_bytes)
         except Exception as e:
-            self._logger.debug("Shazam 인식 호출 실패: %s", e)
+            self._logger.debug("Shazam 인식 호출 실패(%s/%s): %s", language, country, e)
             return None
         finally:
             try:
                 await shazam.http_client.close()
             except Exception:
                 pass
+
+        matches = (result or {}).get("matches") or []
+        track = (result or {}).get("track") or {}
+        if not matches or not (track.get("title") or "").strip():
+            return None
+        return result
+
+    async def recognize_current_audio(self, duration_sec: float = CAPTURE_SECONDS) -> Optional[AudioMatch]:
+        capture_start = time.monotonic()
+        wav_bytes = await asyncio.to_thread(self._record_loopback_wav_sync, duration_sec)
+        if not wav_bytes:
+            return None
+
+        result = None
+        for language, country in self.SHAZAM_LOCALES:
+            result = await self._recognize_with_locale(wav_bytes, language, country)
+            if result is not None:
+                break
+
+        if result is None:
+            return None
 
         matches = result.get("matches") or []
         track = result.get("track") or {}

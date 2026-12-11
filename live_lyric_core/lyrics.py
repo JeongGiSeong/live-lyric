@@ -16,12 +16,12 @@ class LyricsResolver:
     """1단계: 제목 정제 + LRCLIB 싱크 가사 조회 (메모리 + 디스크 캐시)."""
 
     API_URL = "https://lrclib.net/api/search"
-    NETEASE_SEARCH_URL = "https://music.netease.com/api/search/get/web"
-    NETEASE_LYRIC_URL = "https://music.netease.com/api/song/lyric"
+    NETEASE_SEARCH_URL = "https://music.163.com/api/cloudsearch/pc"
+    NETEASE_LYRIC_URL = "https://music.163.com/api/song/lyric"
     HEADERS = {"User-Agent": "LiveLyricOverlay/0.2 (Python/aiohttp)"}
     NETEASE_HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Referer": "https://music.netease.com/",
+        "Referer": "https://music.163.com/",
     }
     LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
     LEADING_INDEX_RE = re.compile(r"^\s*(?:#?\d{1,3}[\.\)\]]\s*|\[\d{1,3}\]\s*)")
@@ -245,9 +245,9 @@ class LyricsResolver:
 
         for q in search_queries:
             try:
-                async with session.get(
+                async with session.post(
                     self.NETEASE_SEARCH_URL,
-                    params={"s": q, "type": "1", "limit": "5"},
+                    data={"s": q, "type": "1", "limit": "6"},
                     headers=self.NETEASE_HEADERS,
                     timeout=aiohttp.ClientTimeout(total=6),
                 ) as resp:
@@ -258,7 +258,9 @@ class LyricsResolver:
                 self._logger.debug("NetEase 검색 실패(%s): %s", q, e)
                 continue
 
-            songs = ((data or {}).get("result") or {}).get("songs") or []
+            if not isinstance(data, dict):
+                continue
+            songs = ((data.get("result") or {}).get("songs") or []) if isinstance(data.get("result"), dict) else []
             if not songs:
                 continue
 
@@ -272,15 +274,16 @@ class LyricsResolver:
                 # 제목이 전혀 무관한 곡 오매칭 방지
                 if t_norm and s_norm and (t_norm not in s_norm and s_norm not in t_norm):
                     continue
-                dur_ms = song.get("duration") or 0
+                dur_ms = song.get("dt") or song.get("duration") or 0
                 song_dur = float(dur_ms) / 1000.0 if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 0.0
                 if duration > 0 and song_dur > 0 and abs(song_dur - duration) > 20.0:
                     continue
+                is_cover_or_live = 1 if re.search(r"(?i)\b(?:cover|live|inst|instrumental|ver\.?)\b|カバー|ライブ", song_name) else 0
                 dur_diff = abs(song_dur - duration) if (duration > 0 and song_dur > 0) else (10000.0 + idx)
-                scored_songs.append((dur_diff, idx, song_id, song_dur))
+                scored_songs.append((is_cover_or_live, dur_diff, idx, song_id, song_dur))
 
-            scored_songs.sort(key=lambda x: (x[0], x[1]))
-            for _, idx, song_id, song_dur in scored_songs[:3]:
+            scored_songs.sort(key=lambda x: (x[0], x[1], x[2]))
+            for is_alt, _, idx, song_id, song_dur in scored_songs[:3]:
                 try:
                     async with session.get(
                         self.NETEASE_LYRIC_URL,
@@ -305,8 +308,8 @@ class LyricsResolver:
                 ]
                 if len(parsed) < 3:
                     continue
-                score_key = self._score_candidate(parsed, song_dur, duration, idx)
-                candidates.append((score_key, parsed))
+                tier, dur_diff, r_idx = self._score_candidate(parsed, song_dur, duration, idx)
+                candidates.append(((is_alt, tier, dur_diff, r_idx), parsed))
 
             if candidates:
                 break

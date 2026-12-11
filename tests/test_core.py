@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
+from live_lyric_core.audio import AudioRecognizer
 from live_lyric_core.bridge import YouTubeBridgeServer
 from live_lyric_core.cache import DiskCache
 from live_lyric_core.config import (
@@ -730,6 +731,38 @@ class TestRuntimeSafety(unittest.TestCase):
             self.assertFalse(s1.closed)
             _run_coro_sync(mgr.close())
             self.assertTrue(s1.closed)
+
+    def test_audio_normalization_and_jp_locale_fallback(self):
+        import numpy as np
+
+        # 무음은 None, 작은 볼륨은 ~0.85 피크로 정규화
+        self.assertIsNone(AudioRecognizer._normalize_mono(np.zeros(100, dtype=np.float32)))
+        quiet = np.array([0.05, -0.1, 0.08], dtype=np.float32)
+        norm = AudioRecognizer._normalize_mono(quiet)
+        self.assertIsNotNone(norm)
+        self.assertAlmostEqual(float(np.max(np.abs(norm))), 0.85, places=2)
+
+        # KR 실패 시 같은 녹음 데이터로 JP 엔드포인트 폴백 확인
+        rec = AudioRecognizer()
+        called_locales = []
+
+        async def _fake_locale(wav_bytes, language, country):
+            called_locales.append((language, country))
+            if country == "KR":
+                return None
+            return {
+                "matches": [{"offset": 30.0}],
+                "track": {"title": "夜に駆ける", "subtitle": "YOASOBI"},
+            }
+
+        with patch("live_lyric_core.audio.asyncio.to_thread", AsyncMock(return_value=b"RIFF_FAKE")), patch.object(
+            rec, "_recognize_with_locale", side_effect=_fake_locale
+        ):
+            match = _run_coro_sync(rec.recognize_current_audio())
+
+        self.assertEqual(called_locales, [("ko-KR", "KR"), ("ja-JP", "JP")])
+        self.assertIsNotNone(match)
+        self.assertEqual((match.artist, match.title), ("YOASOBI", "夜に駆ける"))
 
 
 if __name__ == "__main__":
