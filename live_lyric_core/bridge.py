@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from .models import TrackInfo
 _USERSCRIPT_TEMPLATE = """// ==UserScript==
 // @name         Live-Lyric YouTube Bridge
 // @namespace    https://github.com/live-lyric
-// @version      1.0.0
+// @version      1.1.0
 // @description  유튜브 및 유튜브 뮤직 재생 정보를 Live-Lyric 로컬 가사 오버레이로 전송합니다.
 // @match        https://www.youtube.com/*
 // @match        https://music.youtube.com/*
@@ -37,9 +38,16 @@ _USERSCRIPT_TEMPLATE = """// ==UserScript==
 
   let boundVideo = null;
   let lastSentAt = 0;
+  let lastPathname = location.pathname;
+  let wasActive = false;
 
   function sendPayload(payload) {
     const body = JSON.stringify(payload);
+    if (payload.closed && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+      try {
+        navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain;charset=UTF-8" }));
+      } catch (_) {}
+    }
     if (gmRequest) {
       try {
         gmRequest({
@@ -62,6 +70,13 @@ _USERSCRIPT_TEMPLATE = """// ==UserScript==
         keepalive: Boolean(payload.closed),
       }).catch(() => {});
     } catch (_) {}
+  }
+
+  function sendClosedIfNeeded(force = false) {
+    if (!force && !wasActive) return;
+    wasActive = false;
+    sendPayload({ tab_id: TAB_ID, closed: true });
+    lastSentAt = Date.now();
   }
 
   function isAdPlaying() {
@@ -141,24 +156,33 @@ _USERSCRIPT_TEMPLATE = """// ==UserScript==
     if (!force && now - lastSentAt < 250) return;
 
     if (!IS_YT_MUSIC && location.pathname !== "/watch") {
-      sendPayload({ tab_id: TAB_ID, closed: true });
-      lastSentAt = now;
+      sendClosedIfNeeded(true);
       return;
     }
 
-    if (isAdPlaying()) return;
+    if (isAdPlaying()) {
+      sendClosedIfNeeded();
+      return;
+    }
 
     const video = findActiveVideo();
-    if (!video) return;
+    if (!video) {
+      sendClosedIfNeeded();
+      return;
+    }
 
     const { title, artist } = extractMetadata();
-    if (!title) return;
+    if (!title) {
+      sendClosedIfNeeded();
+      return;
+    }
 
     const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const position = Number.isFinite(video.currentTime) && video.currentTime >= 0 ? video.currentTime : 0;
     const isPlaying = !video.paused && !video.ended && video.readyState >= 2;
     const playbackRate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1.0;
 
+    wasActive = true;
     sendPayload({
       tab_id: TAB_ID,
       url: extractVideoUrl(),
@@ -180,26 +204,47 @@ _USERSCRIPT_TEMPLATE = """// ==UserScript==
     ["play", "pause", "seeked", "ratechange", "loadedmetadata", "ended"].forEach((ev) => {
       video.addEventListener(ev, () => pushState(true), { passive: true });
     });
+    ["emptied", "abort"].forEach((ev) => {
+      video.addEventListener(ev, () => sendClosedIfNeeded(), { passive: true });
+    });
   }
 
+  window.addEventListener("yt-navigate-start", () => {
+    if (!IS_YT_MUSIC) {
+      sendClosedIfNeeded();
+    }
+  });
+
   window.addEventListener("yt-navigate-finish", () => {
+    lastPathname = location.pathname;
+    if (!IS_YT_MUSIC && location.pathname !== "/watch") {
+      sendClosedIfNeeded(true);
+      return;
+    }
     setTimeout(() => {
       ensureVideoListeners();
       pushState(true);
-    }, 300);
+    }, 250);
   });
 
   const handleUnload = () => {
-    sendPayload({ tab_id: TAB_ID, closed: true });
+    sendClosedIfNeeded(true);
   };
   window.addEventListener("pagehide", handleUnload);
   window.addEventListener("beforeunload", handleUnload);
 
   setInterval(() => {
+    if (location.pathname !== lastPathname) {
+      lastPathname = location.pathname;
+      if (!IS_YT_MUSIC && location.pathname !== "/watch") {
+        sendClosedIfNeeded(true);
+        return;
+      }
+    }
     ensureVideoListeners();
     const video = findActiveVideo();
     const playing = Boolean(video && !video.paused && !video.ended);
-    const intervalMs = playing ? 1000 : 3000;
+    const intervalMs = playing ? 1000 : 2500;
     if (Date.now() - lastSentAt >= intervalMs) {
       pushState(true);
     }
@@ -354,7 +399,7 @@ class _TabState:
 class YouTubeBridgeServer:
     """브라우저 유저스크립트(유튜브/유튜브 뮤직)로부터 재생 상태를 수신하는 로컬 HTTP 브릿지."""
 
-    TAB_EXPIRE_SEC = 12.0
+    TAB_EXPIRE_SEC = 3.5
     CORS_HEADERS = {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -447,7 +492,8 @@ class YouTubeBridgeServer:
 
     async def _handle_media(self, request: web.Request) -> web.Response:
         try:
-            payload = await request.json()
+            raw_text = await request.text()
+            payload = json.loads(raw_text)
         except Exception:
             return web.json_response({"ok": False, "error": "invalid_json"}, status=400, headers=self.CORS_HEADERS)
         if not isinstance(payload, dict):

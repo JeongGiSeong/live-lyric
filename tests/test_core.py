@@ -179,8 +179,8 @@ class TestYouTubeBridge(unittest.TestCase):
         self.assertEqual(track2.title, "일시정지 영상")
         self.assertFalse(track2.is_playing)
 
-        # 만료 시간(12초) 초과 시 None 반환
-        self.assertIsNone(bridge.get_current_track(now_mono=120.0))
+        # 만료 시간(3.5초) 초과 시 즉시 None 반환
+        self.assertIsNone(bridge.get_current_track(now_mono=104.0))
 
     def test_embedded_userscript_and_browser_non_music_filter(self):
         bridge = YouTubeBridgeServer(host="127.0.0.1", port=27272)
@@ -350,6 +350,38 @@ class TestLyricsAndPlaylist(unittest.TestCase):
                 self.assertEqual(cache.get("lyrics", "선미::가시나::180"), [[10.0, "어째 갈수록 나만 약해지잖아"]])
             finally:
                 cache.close()
+
+    def test_jpop_chapter_cleaning_and_netease_fallback(self):
+        resolver = LyricsResolver()
+        pl = PlaylistResolver(resolver)
+
+        # 모음집 챕터 앞 숫자, 일본어-한국어 병기, 공백 없는 하이픈 정제 검증
+        ch1 = pl._build_chapter_track(0.0, 200.0, "3 好きになってよ")
+        self.assertEqual((ch1.artist, ch1.title), ("", "好きになってよ"))
+
+        ch2 = pl._build_chapter_track(0.0, 200.0, "倦怠期 — 권태기")
+        self.assertEqual((ch2.artist, ch2.title), ("", "倦怠期"))
+
+        ch3 = pl._build_chapter_track(0.0, 200.0, "Sondia-어른")
+        self.assertEqual((ch3.artist, ch3.title), ("Sondia", "어른"))
+
+        # 영문 복합 하이픈은 오분리되지 않아야 함
+        t_keep, a_keep = resolver.clean_metadata("OOH-AHH하게", "TWICE")
+        self.assertEqual((a_keep, t_keep), ("TWICE", "OOH-AHH하게"))
+
+        # LRCLIB 실패 시 NetEase 2차 폴백 동작 검증
+        fake_http = MagicMock()
+        fake_http.get_session.return_value = MagicMock()
+        resolver_ne = LyricsResolver(http_client=fake_http)
+        ne_expected = [(12.0, "夜に駆ける"), (16.0, "沈むように溶けてゆくように"), (20.0, "二人だけの空が広がる夜に")]
+
+        with patch.object(resolver_ne, "_query_candidates", AsyncMock(return_value=[])), patch.object(
+            resolver_ne, "_query_netease_fallback", AsyncMock(return_value=ne_expected)
+        ) as mock_ne:
+            res = _run_coro_sync(resolver_ne.fetch_lyrics("夜に駆ける", "YOASOBI", 260.0))
+
+        self.assertEqual(res, ne_expected)
+        mock_ne.assert_awaited_once()
 
 
 class TestTranslatorAndSync(unittest.TestCase):

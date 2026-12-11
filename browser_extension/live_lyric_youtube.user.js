@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Live-Lyric YouTube Bridge
 // @namespace    https://github.com/live-lyric
-// @version      1.0.0
+// @version      1.1.0
 // @description  유튜브 및 유튜브 뮤직 재생 정보를 Live-Lyric 로컬 가사 오버레이로 전송합니다.
 // @match        https://www.youtube.com/*
 // @match        https://music.youtube.com/*
@@ -28,9 +28,16 @@
 
   let boundVideo = null;
   let lastSentAt = 0;
+  let lastPathname = location.pathname;
+  let wasActive = false;
 
   function sendPayload(payload) {
     const body = JSON.stringify(payload);
+    if (payload.closed && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+      try {
+        navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain;charset=UTF-8" }));
+      } catch (_) {}
+    }
     if (gmRequest) {
       try {
         gmRequest({
@@ -53,6 +60,13 @@
         keepalive: Boolean(payload.closed),
       }).catch(() => {});
     } catch (_) {}
+  }
+
+  function sendClosedIfNeeded(force = false) {
+    if (!force && !wasActive) return;
+    wasActive = false;
+    sendPayload({ tab_id: TAB_ID, closed: true });
+    lastSentAt = Date.now();
   }
 
   function isAdPlaying() {
@@ -97,7 +111,6 @@
       return { title, artist };
     }
 
-    // 일반 YouTube (/watch)
     const domTitleEl = document.querySelector(
       "ytd-watch-metadata h1 yt-formatted-string, h1.ytd-watch-metadata yt-formatted-string"
     );
@@ -132,26 +145,34 @@
     const now = Date.now();
     if (!force && now - lastSentAt < 250) return;
 
-    // 일반 YouTube 홈 화면 자동 미리보기 등은 제외하고 실제 영상 시청 페이지(/watch)만 추적
     if (!IS_YT_MUSIC && location.pathname !== "/watch") {
-      sendPayload({ tab_id: TAB_ID, closed: true });
-      lastSentAt = now;
+      sendClosedIfNeeded(true);
       return;
     }
 
-    if (isAdPlaying()) return;
+    if (isAdPlaying()) {
+      sendClosedIfNeeded();
+      return;
+    }
 
     const video = findActiveVideo();
-    if (!video) return;
+    if (!video) {
+      sendClosedIfNeeded();
+      return;
+    }
 
     const { title, artist } = extractMetadata();
-    if (!title) return;
+    if (!title) {
+      sendClosedIfNeeded();
+      return;
+    }
 
     const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const position = Number.isFinite(video.currentTime) && video.currentTime >= 0 ? video.currentTime : 0;
     const isPlaying = !video.paused && !video.ended && video.readyState >= 2;
     const playbackRate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1.0;
 
+    wasActive = true;
     sendPayload({
       tab_id: TAB_ID,
       url: extractVideoUrl(),
@@ -173,26 +194,47 @@
     ["play", "pause", "seeked", "ratechange", "loadedmetadata", "ended"].forEach((ev) => {
       video.addEventListener(ev, () => pushState(true), { passive: true });
     });
+    ["emptied", "abort"].forEach((ev) => {
+      video.addEventListener(ev, () => sendClosedIfNeeded(), { passive: true });
+    });
   }
 
+  window.addEventListener("yt-navigate-start", () => {
+    if (!IS_YT_MUSIC) {
+      sendClosedIfNeeded();
+    }
+  });
+
   window.addEventListener("yt-navigate-finish", () => {
+    lastPathname = location.pathname;
+    if (!IS_YT_MUSIC && location.pathname !== "/watch") {
+      sendClosedIfNeeded(true);
+      return;
+    }
     setTimeout(() => {
       ensureVideoListeners();
       pushState(true);
-    }, 300);
+    }, 250);
   });
 
   const handleUnload = () => {
-    sendPayload({ tab_id: TAB_ID, closed: true });
+    sendClosedIfNeeded(true);
   };
   window.addEventListener("pagehide", handleUnload);
   window.addEventListener("beforeunload", handleUnload);
 
   setInterval(() => {
+    if (location.pathname !== lastPathname) {
+      lastPathname = location.pathname;
+      if (!IS_YT_MUSIC && location.pathname !== "/watch") {
+        sendClosedIfNeeded(true);
+        return;
+      }
+    }
     ensureVideoListeners();
     const video = findActiveVideo();
     const playing = Boolean(video && !video.paused && !video.ended);
-    const intervalMs = playing ? 1000 : 3000;
+    const intervalMs = playing ? 1000 : 2500;
     if (Date.now() - lastSentAt >= intervalMs) {
       pushState(true);
     }

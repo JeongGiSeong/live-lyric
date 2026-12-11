@@ -133,6 +133,7 @@ class LiveLyricApp:
         self._active_chapter_idx: int = -1
 
         self._is_audio_mode = False
+        self._audio_started_without_track = False
         self._audio_fallback_active = False
         self._audio_match: Optional[AudioMatch] = None
         self._audio_base_video_pos: Optional[float] = None
@@ -742,6 +743,7 @@ class LiveLyricApp:
         self._active_chapter_idx = -1
         self._prefetched_chapters.clear()
         self._is_audio_mode = False
+        self._audio_started_without_track = False
         self._audio_fallback_active = False
         self._audio_match = None
         self._audio_base_video_pos = None
@@ -805,6 +807,7 @@ class LiveLyricApp:
 
             self._is_playlist_mode = False
             self._is_audio_mode = True
+            self._audio_started_without_track = manual and (latest_track is None)
             self._audio_match = match
             self._audio_base_video_pos = latest_track.position if latest_track is not None else None
             self._last_audio_video_pos = self._audio_base_video_pos
@@ -998,7 +1001,12 @@ class LiveLyricApp:
                 self._current_track = track
 
                 if track is None:
-                    if self._is_audio_mode and self._audio_match is not None and self.sync.lyrics:
+                    if (
+                        self._is_audio_mode
+                        and self._audio_started_without_track
+                        and self._audio_match is not None
+                        and self.sync.lyrics
+                    ):
                         sync_pos = max(0.0, self._audio_match.offset_sec + (time.monotonic() - self._audio_match.recognized_at_mono))
                         four_line = (
                             self.config.foreign_mode != "off"
@@ -1007,11 +1015,12 @@ class LiveLyricApp:
                         )
                         self._render_lyrics_at(sync_pos, four_line)
                     else:
-                        if not self._should_show_sample_lyrics():
+                        if self._active_track_key or self._is_audio_mode:
+                            self._reset_active_track_state()
+                        elif not self._should_show_sample_lyrics():
                             self._clear_overlay_lyrics(four_line=False)
-                        if not self._is_audio_mode:
-                            self._update_tray_tooltip("유튜브 재생 대기 중" if self.config.youtube_bridge_only else "")
-                    await asyncio.sleep(0.1 if self._is_audio_mode else 0.3)
+                        self._update_tray_tooltip("유튜브 재생 대기 중" if self.config.youtube_bridge_only else "")
+                    await asyncio.sleep(0.1 if (self._is_audio_mode and self._audio_started_without_track) else 0.3)
                     continue
 
                 if track.key != self._active_track_key:

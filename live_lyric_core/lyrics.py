@@ -16,8 +16,21 @@ class LyricsResolver:
     """1단계: 제목 정제 + LRCLIB 싱크 가사 조회 (메모리 + 디스크 캐시)."""
 
     API_URL = "https://lrclib.net/api/search"
+    NETEASE_SEARCH_URL = "https://music.netease.com/api/search/get/web"
+    NETEASE_LYRIC_URL = "https://music.netease.com/api/song/lyric"
     HEADERS = {"User-Agent": "LiveLyricOverlay/0.2 (Python/aiohttp)"}
+    NETEASE_HEADERS = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://music.netease.com/",
+    }
     LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
+    LEADING_INDEX_RE = re.compile(r"^\s*(?:#?\d{1,3}[\.\)\]]\s*|\[\d{1,3}\]\s*)")
+    COMPACT_DASH_RE = re.compile(
+        r"(?<=[\uac00-\ud7a3\u3040-\u30ff\u4e00-\u9fff])-(?=\S)|(?<=\S)-(?=[\uac00-\ud7a3\u3040-\u30ff\u4e00-\u9fff])"
+    )
+    NETEASE_CREDIT_RE = re.compile(
+        r"^\s*(?:作词|作曲|编曲|制作人|混音|录音|和声|吉他|贝斯|鼓|弦乐|监制|出品|母带|统筹)\s*[:：]"
+    )
 
     # 유튜브/음원 제목 노이즈 제거용 정규식
     NOISE_PATTERNS = [
@@ -36,19 +49,38 @@ class LyricsResolver:
         self._disk_cache = disk_cache
         self._memory_cache: dict[str, List[Tuple[float, str]]] = {}
 
+    @staticmethod
+    def _has_japanese_or_cjk(text: str) -> bool:
+        return any(
+            ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff")
+            for ch in (text or "")
+        )
+
     def clean_metadata(self, title: str, artist: str) -> Tuple[str, str]:
-        cleaned_title = title
+        cleaned_title = self.LEADING_INDEX_RE.sub("", title or "")
         for pattern in self.NOISE_PATTERNS:
             cleaned_title = re.sub(pattern, "", cleaned_title, flags=re.IGNORECASE)
         cleaned_title = re.sub(r"\s+", " ", cleaned_title).strip(" -–—|")
 
-        cleaned_artist = re.sub(r"\s*-\s*Topic$", "", artist, flags=re.IGNORECASE).strip()
+        cleaned_artist = re.sub(r"\s*-\s*Topic$", "", artist or "", flags=re.IGNORECASE).strip()
 
-        # 유튜브 등에서 "가수 - 곡명" 형태로 제목에 합쳐진 경우 분리
-        if " - " in cleaned_title:
-            parts = [p.strip() for p in cleaned_title.split(" - ", 1)]
-            if len(parts) == 2 and parts[0] and parts[1]:
-                cleaned_artist, cleaned_title = parts[0], parts[1]
+        # 유튜브 등에서 "가수 - 곡명", "가수 — 곡명", "일본어원제 — 한국어번역" 형태 분리
+        dash_parts = re.split(r"\s+[-–—]\s+", cleaned_title, maxsplit=1)
+        if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
+            left, right = dash_parts[0].strip(), dash_parts[1].strip()
+            # "倦怠期 — 권태기"처럼 아티스트 없이 일본어 원제 + 한국어 번역이 병기된 경우 원제만 취함
+            if not cleaned_artist and self._has_japanese_or_cjk(left) and self._has_hangul(right) and not self._has_japanese_or_cjk(right):
+                cleaned_title = left
+            else:
+                cleaned_artist, cleaned_title = left, right
+        elif not cleaned_artist:
+            # "Sondia-어른", "윤미래-ALWAYS"처럼 공백 없는 하이픈 분리 (OOH-AHH 등 영문 복합어는 유지)
+            m_compact = self.COMPACT_DASH_RE.search(cleaned_title)
+            if m_compact:
+                left = cleaned_title[:m_compact.start()].strip()
+                right = cleaned_title[m_compact.end():].strip()
+                if len(left) >= 2 and len(right) >= 1:
+                    cleaned_artist, cleaned_title = left, right
 
         return cleaned_title, cleaned_artist
 
@@ -190,6 +222,100 @@ class LyricsResolver:
                 continue
         return candidates
 
+    async def _query_netease_fallback(
+        self,
+        session: aiohttp.ClientSession,
+        title: str,
+        artist: str,
+        duration: float,
+    ) -> List[Tuple[float, str]]:
+        """LRCLIB 미매칭 시 J-POP/K-POP 싱크 가사가 풍부한 NetEase 공개 LRC API로 2차 조회한다."""
+        search_queries: List[str] = []
+        if artist and title:
+            search_queries.append(f"{artist} {title}")
+        if title:
+            search_queries.append(title)
+            no_brackets = re.sub(r"[「」『』()\[\]]", " ", title)
+            no_brackets = re.sub(r"\s+", " ", no_brackets).strip()
+            if no_brackets and no_brackets not in search_queries:
+                search_queries.append(no_brackets)
+
+        t_norm = re.sub(r"[\s「」『』()\[\]\-–—.,!?]+", "", title or "").lower()
+        candidates: List[Tuple[Tuple[int, float, int], List[Tuple[float, str]]]] = []
+
+        for q in search_queries:
+            try:
+                async with session.get(
+                    self.NETEASE_SEARCH_URL,
+                    params={"s": q, "type": "1", "limit": "5"},
+                    headers=self.NETEASE_HEADERS,
+                    timeout=aiohttp.ClientTimeout(total=6),
+                ) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json(content_type=None)
+            except Exception as e:
+                self._logger.debug("NetEase 검색 실패(%s): %s", q, e)
+                continue
+
+            songs = ((data or {}).get("result") or {}).get("songs") or []
+            if not songs:
+                continue
+
+            scored_songs = []
+            for idx, song in enumerate(songs):
+                song_id = song.get("id")
+                song_name = str(song.get("name") or "").strip()
+                if not song_id or not song_name:
+                    continue
+                s_norm = re.sub(r"[\s「」『』()\[\]\-–—.,!?]+", "", song_name).lower()
+                # 제목이 전혀 무관한 곡 오매칭 방지
+                if t_norm and s_norm and (t_norm not in s_norm and s_norm not in t_norm):
+                    continue
+                dur_ms = song.get("duration") or 0
+                song_dur = float(dur_ms) / 1000.0 if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 0.0
+                if duration > 0 and song_dur > 0 and abs(song_dur - duration) > 20.0:
+                    continue
+                dur_diff = abs(song_dur - duration) if (duration > 0 and song_dur > 0) else (10000.0 + idx)
+                scored_songs.append((dur_diff, idx, song_id, song_dur))
+
+            scored_songs.sort(key=lambda x: (x[0], x[1]))
+            for _, idx, song_id, song_dur in scored_songs[:3]:
+                try:
+                    async with session.get(
+                        self.NETEASE_LYRIC_URL,
+                        params={"id": str(song_id), "lv": "1", "kv": "1", "tv": "-1"},
+                        headers=self.NETEASE_HEADERS,
+                        timeout=aiohttp.ClientTimeout(total=6),
+                    ) as lresp:
+                        if lresp.status != 200:
+                            continue
+                        ldata = await lresp.json(content_type=None)
+                except Exception as e:
+                    self._logger.debug("NetEase 가사 조회 실패(%s): %s", song_id, e)
+                    continue
+
+                raw_lrc = ((ldata or {}).get("lrc") or {}).get("lyric") or ""
+                if not raw_lrc:
+                    continue
+                parsed = [
+                    (ts, txt)
+                    for ts, txt in self.parse_lrc(raw_lrc)
+                    if not self.NETEASE_CREDIT_RE.match(txt)
+                ]
+                if len(parsed) < 3:
+                    continue
+                score_key = self._score_candidate(parsed, song_dur, duration, idx)
+                candidates.append((score_key, parsed))
+
+            if candidates:
+                break
+
+        if not candidates:
+            return []
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+
     async def fetch_lyrics(self, title: str, artist: str, duration: float = 0.0) -> List[Tuple[float, str]]:
         cache_key = f"{artist.lower()}::{title.lower()}::{int(round(duration))}"
         prefer_hangul = self._has_hangul(title) or self._has_hangul(artist)
@@ -212,6 +338,7 @@ class LyricsResolver:
         c_title, c_artist = self.clean_metadata(title, artist)
         short_title = re.sub(r"\(.*?\)", "", c_title).strip()
         short_artist = re.sub(r"\(.*?\)", "", c_artist).strip()
+        plain_title = re.sub(r"[「」『』]", "", short_title).strip()
 
         queries = []
         if c_artist:
@@ -222,6 +349,8 @@ class LyricsResolver:
         queries.append({"q": c_title})
         if short_title and short_title != c_title:
             queries.append({"q": short_title})
+        if plain_title and plain_title not in (c_title, short_title):
+            queries.append({"q": plain_title})
 
         if self._http_client is not None:
             session = self._http_client.get_session()
@@ -234,7 +363,20 @@ class LyricsResolver:
         if candidates:
             candidates.sort(key=lambda x: x[0])
             parsed_best = candidates[0][1]
-        elif cached_fallback:
+
+        # LRCLIB 미매칭 시 NetEase 공개 LRC API로 2차 폴백 (J-POP 등 커버리지 보강)
+        if not parsed_best or (prefer_hangul and not self._lyrics_have_hangul(parsed_best)):
+            if self._http_client is not None:
+                ne_lyrics = await self._query_netease_fallback(
+                    self._http_client.get_session(), c_title, c_artist, duration
+                )
+            else:
+                async with aiohttp.ClientSession(headers=self.NETEASE_HEADERS) as session:
+                    ne_lyrics = await self._query_netease_fallback(session, c_title, c_artist, duration)
+            if ne_lyrics and (not parsed_best or (prefer_hangul and self._lyrics_have_hangul(ne_lyrics))):
+                parsed_best = ne_lyrics
+
+        if not parsed_best and cached_fallback:
             parsed_best = cached_fallback
 
         self._memory_cache[cache_key] = parsed_best
@@ -247,7 +389,7 @@ class PlaylistResolver:
     """2단계: yt-dlp 모음집 챕터/설명란 타임스탬프 파싱."""
 
     TIMESTAMP_RE = re.compile(r"[\[\(]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\]\)]?")
-    LEADING_INDEX_RE = re.compile(r"^\s*(?:#?\d{1,3}[\.\)\]]\s*|\[\d{1,3}\]\s*)")
+    LEADING_INDEX_RE = re.compile(r"^\s*(?:#?\d{1,3}[\.\)\]]\s*|\[\d{1,3}\]\s*|\d{1,2}\s+(?=[^\d\s]))")
     PLAYLIST_HINT_RE = re.compile(
         r"(?i)\b(?:playlist|mix|medley|compilation|ost)\b|플레이리스트|플리|모음집|모음|메들리|노동요|드라이브\s*(?:팝송|노래|음악)|[0-9]+\s*(?:시간|hours?|hr)"
     )
@@ -283,11 +425,12 @@ class PlaylistResolver:
         return 0.0
 
     def _build_chapter_track(self, start: float, end: float, raw_title: str) -> ChapterTrack:
-        c_title, c_artist = self._lyrics_resolver.clean_metadata(raw_title, "")
+        stripped = self.LEADING_INDEX_RE.sub("", (raw_title or "").strip()).strip()
+        c_title, c_artist = self._lyrics_resolver.clean_metadata(stripped, "")
         return ChapterTrack(
             start_time=start,
             end_time=end,
-            title=c_title or raw_title.strip(),
+            title=c_title or stripped or raw_title.strip(),
             artist=c_artist,
         )
 
