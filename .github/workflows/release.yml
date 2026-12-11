@@ -6,7 +6,7 @@ on:
       tag_name:
         description: "릴리즈 태그 (예: v1.0.0)"
         required: true
-        default: "v1.1.1"
+        default: "v1.1.2"
   push:
     tags:
       - "v*"

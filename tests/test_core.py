@@ -366,6 +366,9 @@ class TestLyricsAndPlaylist(unittest.TestCase):
         ch3 = pl._build_chapter_track(0.0, 200.0, "Sondia-어른")
         self.assertEqual((ch3.artist, ch3.title), ("Sondia", "어른"))
 
+        ch4 = pl._build_chapter_track(0.0, 219.0, "UNIS(유니스) | 하늘땅 별땅")
+        self.assertEqual((ch4.artist, ch4.title), ("UNIS(유니스)", "하늘땅 별땅"))
+
         # 영문 복합 하이픈은 오분리되지 않아야 함
         t_keep, a_keep = resolver.clean_metadata("OOH-AHH하게", "TWICE")
         self.assertEqual((a_keep, t_keep), ("TWICE", "OOH-AHH하게"))

@@ -64,10 +64,10 @@ class LyricsResolver:
 
         cleaned_artist = re.sub(r"\s*-\s*Topic$", "", artist or "", flags=re.IGNORECASE).strip()
 
-        # 유튜브 등에서 "가수 - 곡명", "가수 — 곡명", "일본어원제 — 한국어번역" 형태 분리
-        dash_parts = re.split(r"\s+[-–—]\s+", cleaned_title, maxsplit=1)
-        if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
-            left, right = dash_parts[0].strip(), dash_parts[1].strip()
+        # 유튜브 등에서 "가수 - 곡명", "가수 — 곡명", "가수 | 곡명", "일본어원제 — 한국어번역" 형태 분리
+        sep_parts = re.split(r"\s+(?:[-–—]|[|｜│])\s+", cleaned_title, maxsplit=1)
+        if len(sep_parts) == 2 and sep_parts[0].strip() and sep_parts[1].strip():
+            left, right = sep_parts[0].strip(), sep_parts[1].strip()
             # "倦怠期 — 권태기"처럼 아티스트 없이 일본어 원제 + 한국어 번역이 병기된 경우 원제만 취함
             if not cleaned_artist and self._has_japanese_or_cjk(left) and self._has_hangul(right) and not self._has_japanese_or_cjk(right):
                 cleaned_title = left
@@ -231,8 +231,11 @@ class LyricsResolver:
     ) -> List[Tuple[float, str]]:
         """LRCLIB 미매칭 시 J-POP/K-POP 싱크 가사가 풍부한 NetEase 공개 LRC API로 2차 조회한다."""
         search_queries: List[str] = []
+        short_artist = re.sub(r"\(.*?\)", "", artist or "").strip()
         if artist and title:
             search_queries.append(f"{artist} {title}")
+        if short_artist and title and short_artist != artist:
+            search_queries.append(f"{short_artist} {title}")
         if title:
             search_queries.append(title)
             no_brackets = re.sub(r"[「」『』()\[\]]", " ", title)
