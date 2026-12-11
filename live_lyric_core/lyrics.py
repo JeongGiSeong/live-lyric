@@ -287,58 +287,78 @@ class PlaylistResolver:
             tracks.append(self._build_chapter_track(start, end, label))
         return tracks
 
-    def _fetch_chapters_sync(self, title: str, artist: str, duration: float) -> List[ChapterTrack]:
-        raw_full = f"{artist} {title}".strip() if artist else title.strip()
-        clean_full = self.clean_search_query(raw_full)
-        clean_title = self.clean_search_query(title)
-        queries: List[str] = []
-        for q in (clean_full, clean_title, raw_full):
-            if q and q not in queries:
-                queries.append(q)
+    @staticmethod
+    def _normalize_youtube_url(video_url: str) -> str:
+        raw = (video_url or "").strip()
+        if not raw:
+            return ""
+        m = re.search(r"(?:[?&]v=|youtu\.be/)([A-Za-z0-9_-]{11})", raw)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+        return ""
 
-        flat_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "extract_flat": "in_playlist",
-            "ignoreerrors": True,
-        }
-        entries = []
-        for query in queries:
-            try:
-                with yt_dlp.YoutubeDL(flat_opts) as ydl:
-                    search_res = ydl.extract_info(f"ytsearch5:{query}", download=False)
-                entries = [e for e in (search_res or {}).get("entries", []) if e]
-                if entries:
-                    break
-            except Exception as e:
-                self._logger.debug("yt-dlp 검색 실패(%s): %s", query, e)
+    def _fetch_chapters_sync(
+        self,
+        title: str,
+        artist: str,
+        duration: float,
+        video_url: str = "",
+    ) -> List[ChapterTrack]:
+        direct_url = self._normalize_youtube_url(video_url)
+        target_url = direct_url
 
-        if not entries:
-            return []
+        if not target_url:
+            raw_full = f"{artist} {title}".strip() if artist else title.strip()
+            clean_full = self.clean_search_query(raw_full)
+            clean_title = self.clean_search_query(title)
+            queries: List[str] = []
+            for q in (clean_full, clean_title, raw_full):
+                if q and q not in queries:
+                    queries.append(q)
 
-        best_entry = entries[0]
-        if duration > 0:
-            scored = []
-            for idx, entry in enumerate(entries):
-                e_dur = entry.get("duration")
-                diff = abs(float(e_dur) - duration) if isinstance(e_dur, (int, float)) and e_dur > 0 else 99999.0 + idx
-                scored.append((diff, entry))
-            scored.sort(key=lambda x: x[0])
-            best_entry = scored[0][1]
-        elif self.looks_like_playlist(title):
-            long_entries = [
-                e for e in entries
-                if isinstance(e.get("duration"), (int, float)) and float(e["duration"]) >= 240.0
-            ]
-            if long_entries:
-                best_entry = long_entries[0]
+            flat_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "extract_flat": "in_playlist",
+                "ignoreerrors": True,
+            }
+            entries = []
+            for query in queries:
+                try:
+                    with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                        search_res = ydl.extract_info(f"ytsearch5:{query}", download=False)
+                    entries = [e for e in (search_res or {}).get("entries", []) if e]
+                    if entries:
+                        break
+                except Exception as e:
+                    self._logger.debug("yt-dlp 검색 실패(%s): %s", query, e)
 
-        video_url = best_entry.get("url") or best_entry.get("id")
-        if not video_url:
-            return []
-        if not str(video_url).startswith("http"):
-            video_url = f"https://www.youtube.com/watch?v={video_url}"
+            if not entries:
+                return []
+
+            best_entry = entries[0]
+            if duration > 0:
+                scored = []
+                for idx, entry in enumerate(entries):
+                    e_dur = entry.get("duration")
+                    diff = abs(float(e_dur) - duration) if isinstance(e_dur, (int, float)) and e_dur > 0 else 99999.0 + idx
+                    scored.append((diff, entry))
+                scored.sort(key=lambda x: x[0])
+                best_entry = scored[0][1]
+            elif self.looks_like_playlist(title):
+                long_entries = [
+                    e for e in entries
+                    if isinstance(e.get("duration"), (int, float)) and float(e["duration"]) >= 240.0
+                ]
+                if long_entries:
+                    best_entry = long_entries[0]
+
+            target_url = best_entry.get("url") or best_entry.get("id") or ""
+            if not target_url:
+                return []
+            if not str(target_url).startswith("http"):
+                target_url = f"https://www.youtube.com/watch?v={target_url}"
 
         detail_opts = {
             "quiet": True,
@@ -348,7 +368,7 @@ class PlaylistResolver:
         }
         try:
             with yt_dlp.YoutubeDL(detail_opts) as ydl:
-                info = ydl.extract_info(video_url, download=False)
+                info = ydl.extract_info(target_url, download=False)
         except Exception as e:
             self._logger.debug("yt-dlp 상세 조회 실패: %s", e)
             return []
@@ -366,8 +386,19 @@ class PlaylistResolver:
         description = info.get("description") or ""
         return self.parse_description_timestamps(description, total_dur)
 
-    async def fetch_chapters(self, title: str, artist: str, duration: float = 0.0) -> List[ChapterTrack]:
-        cache_key = f"{artist.lower()}::{title.lower()}::{int(round(duration))}"
+    async def fetch_chapters(
+        self,
+        title: str,
+        artist: str,
+        duration: float = 0.0,
+        video_url: str = "",
+    ) -> List[ChapterTrack]:
+        direct_url = self._normalize_youtube_url(video_url)
+        if direct_url:
+            cache_key = f"url::{direct_url}"
+        else:
+            cache_key = f"{artist.lower()}::{title.lower()}::{int(round(duration))}"
+
         if cache_key in self._cache:
             return self._cache[cache_key]
 
@@ -386,7 +417,7 @@ class PlaylistResolver:
                 self._cache[cache_key] = restored
                 return restored
 
-        tracks = await asyncio.to_thread(self._fetch_chapters_sync, title, artist, duration)
+        tracks = await asyncio.to_thread(self._fetch_chapters_sync, title, artist, duration, direct_url)
         self._cache[cache_key] = tracks
         if tracks and self._disk_cache is not None:
             serialized = [

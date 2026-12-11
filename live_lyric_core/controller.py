@@ -12,10 +12,12 @@ from PyQt6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, Q
 from PyQt6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMenu, QSystemTrayIcon
 
 from .audio import AudioRecognizer
+from .bridge import YouTubeBridgeServer
 from .cache import DiskCache
-from .config import ConfigManager, setup_logging
+from .config import ConfigManager, get_log_file_path, setup_logging
 from .hotkeys import GlobalHotkeyFilter
 from .http_client import HttpClientManager
+from .log_dialog import LogViewerDialog
 from .lyrics import LyricsResolver, PlaylistResolver
 from .media import SMTCWatcher
 from .models import AudioMatch, ChapterTrack, TrackInfo
@@ -89,6 +91,7 @@ class LiveLyricApp:
         self.http_client = HttpClientManager()
 
         self.watcher = SMTCWatcher()
+        self.bridge = YouTubeBridgeServer()
         self.resolver = LyricsResolver(http_client=self.http_client, disk_cache=self.disk_cache)
         self.playlist_resolver = PlaylistResolver(self.resolver, disk_cache=self.disk_cache)
         self.audio_recognizer = AudioRecognizer()
@@ -113,7 +116,9 @@ class LiveLyricApp:
         self._lyric_generation: int = 0
         self._running = True
         self._settings_dialog: Optional[OverlaySettingsDialog] = None
+        self._log_dialog: Optional[LogViewerDialog] = None
         self._previewing_settings = False
+        self._status_summary = "재생 대기 중"
 
         self._media_load_task: Optional[asyncio.Task] = None
         self._chapter_load_task: Optional[asyncio.Task] = None
@@ -195,9 +200,9 @@ class LiveLyricApp:
         self.tray_icon.setToolTip("Live-Lyric 실시간 가사 오버레이")
 
         menu = QMenu()
-        header = QAction("Live-Lyric (실행 중)", menu)
-        header.setEnabled(False)
-        menu.addAction(header)
+        self._act_status_header = QAction("상태: 재생 대기 중", menu)
+        self._act_status_header.setEnabled(False)
+        menu.addAction(self._act_status_header)
         menu.addSeparator()
 
         self._act_move = QAction("위치 이동 모드 (Ctrl+Alt+L)", menu)
@@ -213,6 +218,18 @@ class LiveLyricApp:
         act_rec = QAction("현재 재생 곡 오디오 인식 (Ctrl+Alt+R)", menu)
         act_rec.triggered.connect(self._request_manual_audio_recognition)
         menu.addAction(act_rec)
+
+        self._act_youtube_only = QAction("유튜브 연동만 감지", menu)
+        self._act_youtube_only.setCheckable(True)
+        self._act_youtube_only.setChecked(self.config.youtube_bridge_only)
+        self._act_youtube_only.triggered.connect(self._toggle_youtube_bridge_only)
+        menu.addAction(self._act_youtube_only)
+
+        self._act_pause_detection = QAction("가사 감지 일시 중지", menu)
+        self._act_pause_detection.setCheckable(True)
+        self._act_pause_detection.setChecked(self.config.detection_paused)
+        self._act_pause_detection.triggered.connect(self._toggle_detection_paused)
+        menu.addAction(self._act_pause_detection)
 
         act_settings = QAction("오버레이 스타일 설정...", menu)
         act_settings.triggered.connect(self._open_settings_dialog)
@@ -252,6 +269,10 @@ class LiveLyricApp:
         act_reset_pos = QAction("오버레이 위치 초기화", menu)
         act_reset_pos.triggered.connect(self._reset_overlay_position)
         menu.addAction(act_reset_pos)
+
+        act_logs = QAction("실시간 로그 보기...", menu)
+        act_logs.triggered.connect(self._open_log_dialog)
+        menu.addAction(act_logs)
         menu.addSeparator()
 
         act_quit = QAction("종료 (Ctrl+Alt+Q)", menu)
@@ -264,6 +285,7 @@ class LiveLyricApp:
         self.tray_icon.show()
 
     def _update_tray_tooltip(self, detail: str = ""):
+        self._status_summary = detail or "재생 대기 중"
         if not hasattr(self, "tray_icon"):
             return
         msg = f"Live-Lyric | {detail}" if detail else "Live-Lyric 실시간 가사 오버레이"
@@ -298,8 +320,12 @@ class LiveLyricApp:
         self._gemini_model_menu.addAction(act_custom)
 
     def _sync_tray_menu_states(self):
+        summary = self._status_summary if len(self._status_summary) <= 46 else (self._status_summary[:43] + "...")
+        self._act_status_header.setText(f"상태: {summary}")
         self._act_move.setChecked(not self.overlay.is_locked)
         self._act_hide.setChecked(self.overlay.is_overlay_hidden)
+        self._act_youtube_only.setChecked(self.config.youtube_bridge_only)
+        self._act_pause_detection.setChecked(self.config.detection_paused)
         mode_short = {
             "auto": "자동(발음+번역)",
             "orig_trans": "원문+번역",
@@ -519,6 +545,57 @@ class LiveLyricApp:
         self.config.clear_window_pos()
         self.overlay.show_toast("오버레이 위치 초기화")
 
+    def _open_log_dialog(self):
+        if self._log_dialog is not None and self._log_dialog.isVisible():
+            self._log_dialog.refresh(force=True)
+            self._log_dialog.raise_()
+            self._log_dialog.activateWindow()
+            return
+        dlg = LogViewerDialog(get_log_file_path())
+        dlg.finished.connect(self._on_log_dialog_closed)
+        self._log_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_log_dialog_closed(self, _result: int):
+        self._log_dialog = None
+
+    def _reset_active_track_state(self):
+        self._active_track_key = ""
+        self._active_lyric_song = None
+        self._reset_playback_modes()
+        self.sync.set_lyrics([])
+        if not self._should_show_sample_lyrics():
+            self._clear_overlay_lyrics(four_line=False)
+
+    def _toggle_youtube_bridge_only(self):
+        enabled = not self.config.youtube_bridge_only
+        self.config.set_youtube_bridge_only(enabled)
+        self._reset_active_track_state()
+        if enabled:
+            self.overlay.show_toast("유튜브 연동만 감지 (다른 사이트 무시)")
+        else:
+            self.overlay.show_toast("모든 미디어 앱 감지 (SMTC 포함)")
+
+    def _toggle_detection_paused(self):
+        paused = not self.config.detection_paused
+        self.config.set_detection_paused(paused)
+        if paused:
+            self._reset_active_track_state()
+            self.overlay.show_toast("가사 감지 일시 중지됨")
+        else:
+            self._active_track_key = ""
+            self.overlay.show_toast("가사 감지 재개됨")
+
+    async def _get_active_track(self) -> Optional[TrackInfo]:
+        bridge_track = self.bridge.get_current_track()
+        if self.config.youtube_bridge_only:
+            return bridge_track
+        if bridge_track is not None:
+            return bridge_track
+        return await self.watcher.get_current_track()
+
     @staticmethod
     def _fmt_time(sec: float) -> str:
         total = int(max(0, sec))
@@ -544,6 +621,8 @@ class LiveLyricApp:
         self.hotkey_filter.unregister_all()
         if self._settings_dialog is not None:
             self._settings_dialog.close()
+        if self._log_dialog is not None:
+            self._log_dialog.close()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
         self.overlay.close()
@@ -678,7 +757,7 @@ class LiveLyricApp:
             if not manual and (expected_track_key != self._active_track_key or self._is_playlist_mode):
                 return
 
-            latest_track = await self.watcher.get_current_track()
+            latest_track = await self._get_active_track()
             self._current_track = latest_track
 
             self._is_playlist_mode = False
@@ -691,8 +770,11 @@ class LiveLyricApp:
 
             if lyrics:
                 self._logger.info("    -> 싱크 가사 로드 완료 (%d줄)", len(lyrics))
+                self._update_tray_tooltip(f"[오디오] {disp_artist}{match.title} ({len(lyrics)}줄)")
             else:
                 self._logger.info("    -> 인식된 곡의 싱크 가사 없음")
+                self._update_tray_tooltip(f"[오디오] {disp_artist}{match.title} (가사 없음)")
+                self.overlay.show_toast(f"싱크 가사 없음: {disp_artist}{match.title}", duration_ms=2500)
         finally:
             self._is_recognizing = False
 
@@ -710,7 +792,9 @@ class LiveLyricApp:
                     self._logger.info("  -> 긴 영상 감지: 유튜브 모음집 챕터/타임스탬프 조회 중...")
                 else:
                     self._logger.info("  -> 모음집 키워드 감지: 유튜브 모음집 챕터/타임스탬프 조회 중...")
-                chapters = await self.playlist_resolver.fetch_chapters(track.title, track.artist, track.duration)
+                chapters = await self.playlist_resolver.fetch_chapters(
+                    track.title, track.artist, track.duration, video_url=track.video_url
+                )
                 tried_playlist = True
                 if track.duration >= self.FALLBACK_PLAYLIST_MIN_DURATION:
                     self._late_playlist_checked = True
@@ -719,7 +803,9 @@ class LiveLyricApp:
                 lyrics = await self.resolver.fetch_lyrics(track.title, track.artist, track.duration)
                 if not lyrics and not tried_playlist and track.duration >= self.FALLBACK_PLAYLIST_MIN_DURATION:
                     self._logger.info("  -> 단일 곡 가사 없음: 모음집 타임스탬프 폴백 조회 중...")
-                    chapters = await self.playlist_resolver.fetch_chapters(track.title, track.artist, track.duration)
+                    chapters = await self.playlist_resolver.fetch_chapters(
+                        track.title, track.artist, track.duration, video_url=track.video_url
+                    )
                     self._late_playlist_checked = True
         except asyncio.CancelledError:
             return
@@ -765,8 +851,11 @@ class LiveLyricApp:
         self._update_tray_tooltip(f"[트랙 {idx + 1}/{len(self._chapters)}] {disp_artist}{chap.title}")
         if lyrics:
             self._logger.info("    -> 싱크 가사 로드 완료 (%d줄)", len(lyrics))
+            self._update_tray_tooltip(f"[트랙 {idx + 1}/{len(self._chapters)}] {disp_artist}{chap.title} ({len(lyrics)}줄)")
         else:
             self._logger.info("    -> 싱크 가사 없음")
+            self._update_tray_tooltip(f"[트랙 {idx + 1}/{len(self._chapters)}] {disp_artist}{chap.title} (가사 없음)")
+            self.overlay.show_toast(f"싱크 가사 없음: {disp_artist}{chap.title}", duration_ms=2500)
 
     async def _prefetch_chapter(self, expected_key: str, idx: int, chap: ChapterTrack):
         try:
@@ -841,6 +930,8 @@ class LiveLyricApp:
             "단축키: Ctrl+Alt+L(이동) | Ctrl+Alt+[/](싱크) | Ctrl+Alt+T(번역모드) | Ctrl+Alt+R(오디오인식) | Ctrl+Alt+H(숨김) | Ctrl+Alt+Q(종료)"
         )
 
+        await self.bridge.start()
+
         try:
             while self._running:
                 if self._manual_audio_requested:
@@ -848,7 +939,17 @@ class LiveLyricApp:
                     self._audio_retry_count = 0
                     asyncio.create_task(self._run_audio_recognition(self._active_track_key, manual=True))
 
-                track = await self.watcher.get_current_track()
+                if self.config.detection_paused:
+                    self._current_track = None
+                    if self._active_track_key or self._is_audio_mode:
+                        self._reset_active_track_state()
+                    elif not self._should_show_sample_lyrics():
+                        self._clear_overlay_lyrics(four_line=False)
+                    self._update_tray_tooltip("감지 일시 중지")
+                    await asyncio.sleep(0.3)
+                    continue
+
+                track = await self._get_active_track()
                 self._current_track = track
 
                 if track is None:
@@ -864,7 +965,7 @@ class LiveLyricApp:
                         if not self._should_show_sample_lyrics():
                             self._clear_overlay_lyrics(four_line=False)
                         if not self._is_audio_mode:
-                            self._update_tray_tooltip("")
+                            self._update_tray_tooltip("유튜브 재생 대기 중" if self.config.youtube_bridge_only else "")
                     await asyncio.sleep(0.1 if self._is_audio_mode else 0.3)
                     continue
 
@@ -967,6 +1068,7 @@ class LiveLyricApp:
 
     async def shutdown(self):
         self._cancel_background_tasks()
+        await self.bridge.stop()
         await self.http_client.close()
         self.disk_cache.close()
 

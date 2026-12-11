@@ -6,12 +6,14 @@ from .config import (
     dpapi_decrypt,
     dpapi_encrypt,
     get_app_data_dir,
+    get_log_file_path,
     normalize_overlay_style,
     setup_logging,
 )
 from .controller import LiveLyricApp, SingleInstanceLock, main
 from .hotkeys import GlobalHotkeyFilter
 from .http_client import HttpClientManager
+from .log_dialog import LogViewerDialog
 from .lyrics import LyricsResolver, PlaylistResolver
 from .media import SMTCWatcher
 from .models import AudioMatch, ChapterTrack, TrackInfo
@@ -37,6 +39,7 @@ __all__ = [
     "GlobalHotkeyFilter",
     "HttpClientManager",
     "LiveLyricApp",
+    "LogViewerDialog",
     "LyricTranslator",
     "LyricsResolver",
     "OutlinedLabel",
@@ -53,6 +56,7 @@ __all__ = [
     "dpapi_decrypt",
     "dpapi_encrypt",
     "get_app_data_dir",
+    "get_log_file_path",
     "main",
     "normalize_overlay_style",
     "resolve_available_font",

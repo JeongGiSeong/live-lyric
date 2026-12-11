@@ -8,6 +8,7 @@ class TrackInfo:
     position: float  # 현재 재생 위치 (초)
     is_playing: bool
     duration: float = 0.0  # 전체 재생 길이 (초)
+    video_url: str = ""    # 유튜브 등 원본 영상 URL (있을 경우 2단계 직접 조회)
 
     @property
     def key(self) -> str:

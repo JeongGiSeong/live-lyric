@@ -1,0 +1,178 @@
+import logging
+import time
+from dataclasses import dataclass
+from typing import Dict, Optional
+
+from aiohttp import web
+
+from .models import TrackInfo
+
+
+@dataclass
+class _TabState:
+    tab_id: str
+    title: str
+    artist: str
+    video_url: str
+    base_pos: float
+    duration: float
+    is_playing: bool
+    playback_rate: float
+    updated_mono: float
+
+
+class YouTubeBridgeServer:
+    """브라우저 유저스크립트(유튜브/유튜브 뮤직)로부터 재생 상태를 수신하는 로컬 HTTP 브릿지."""
+
+    TAB_EXPIRE_SEC = 12.0
+    CORS_HEADERS = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+    }
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 27272):
+        self.host = host
+        self.port = port
+        self._logger = logging.getLogger("live_lyric.bridge")
+        self._tabs: Dict[str, _TabState] = {}
+        self._runner: Optional[web.AppRunner] = None
+        self._site: Optional[web.TCPSite] = None
+        self._started = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._started
+
+    async def start(self) -> bool:
+        if self._started:
+            return True
+        try:
+            app = web.Application()
+            app.router.add_route("OPTIONS", "/media", self._handle_options)
+            app.router.add_get("/health", self._handle_health)
+            app.router.add_post("/media", self._handle_media)
+
+            runner = web.AppRunner(app, access_log=None)
+            await runner.setup()
+            site = web.TCPSite(runner, self.host, self.port)
+            await site.start()
+
+            self._runner = runner
+            self._site = site
+            self._started = True
+            self._logger.info("유튜브 연동 브릿지 서버 시작: http://%s:%d/media", self.host, self.port)
+            return True
+        except Exception as e:
+            self._logger.warning("유튜브 연동 브릿지 서버 시작 실패 (포트 %d): %s", self.port, e)
+            return False
+
+    async def stop(self):
+        self._started = False
+        if self._runner is not None:
+            try:
+                await self._runner.cleanup()
+            except Exception:
+                pass
+            self._runner = None
+            self._site = None
+
+    async def _handle_options(self, _request: web.Request) -> web.Response:
+        return web.Response(status=204, headers=self.CORS_HEADERS)
+
+    async def _handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"ok": True}, headers=self.CORS_HEADERS)
+
+    async def _handle_media(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400, headers=self.CORS_HEADERS)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "invalid_payload"}, status=400, headers=self.CORS_HEADERS)
+
+        self.update_from_payload(payload)
+        return web.json_response({"ok": True}, headers=self.CORS_HEADERS)
+
+    def update_from_payload(self, payload: dict, now_mono: Optional[float] = None):
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        tab_id = str(payload.get("tab_id") or "default").strip() or "default"
+
+        if payload.get("closed"):
+            self._tabs.pop(tab_id, None)
+            return
+
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            self._tabs.pop(tab_id, None)
+            return
+
+        artist = str(payload.get("artist") or "").strip()
+        video_url = str(payload.get("url") or "").strip()
+
+        try:
+            pos = max(0.0, float(payload.get("position") or 0.0))
+        except Exception:
+            pos = 0.0
+
+        try:
+            dur = max(0.0, float(payload.get("duration") or 0.0))
+        except Exception:
+            dur = 0.0
+
+        try:
+            rate = float(payload.get("playback_rate") or 1.0)
+            if rate <= 0:
+                rate = 1.0
+        except Exception:
+            rate = 1.0
+
+        is_playing = bool(payload.get("is_playing"))
+
+        self._tabs[tab_id] = _TabState(
+            tab_id=tab_id,
+            title=title,
+            artist=artist,
+            video_url=video_url,
+            base_pos=pos,
+            duration=dur,
+            is_playing=is_playing,
+            playback_rate=rate,
+            updated_mono=now,
+        )
+
+    def _prune_expired(self, now: float):
+        expired = [
+            tid for tid, st in self._tabs.items()
+            if (now - st.updated_mono) > self.TAB_EXPIRE_SEC
+        ]
+        for tid in expired:
+            self._tabs.pop(tid, None)
+
+    def get_current_track(self, now_mono: Optional[float] = None) -> Optional[TrackInfo]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self._prune_expired(now)
+        if not self._tabs:
+            return None
+
+        # 재생 중인 탭을 최우선으로, 같으면 가장 최근 업데이트된 탭 선택
+        playing_tabs = [st for st in self._tabs.values() if st.is_playing]
+        pool = playing_tabs if playing_tabs else list(self._tabs.values())
+        chosen = max(pool, key=lambda st: st.updated_mono)
+
+        if chosen.is_playing:
+            elapsed = max(0.0, now - chosen.updated_mono)
+            est_pos = chosen.base_pos + elapsed * chosen.playback_rate
+            if chosen.duration > 0:
+                est_pos = min(est_pos, chosen.duration)
+        else:
+            est_pos = chosen.base_pos
+
+        return TrackInfo(
+            title=chosen.title,
+            artist=chosen.artist,
+            position=max(0.0, est_pos),
+            is_playing=chosen.is_playing,
+            duration=chosen.duration,
+            video_url=chosen.video_url,
+        )

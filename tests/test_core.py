@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
+from live_lyric_core.bridge import YouTubeBridgeServer
 from live_lyric_core.cache import DiskCache
 from live_lyric_core.config import (
     DEFAULT_OVERLAY_STYLE,
@@ -18,6 +19,7 @@ from live_lyric_core.config import (
 )
 from live_lyric_core.controller import SingleInstanceLock
 from live_lyric_core.http_client import HttpClientManager
+from live_lyric_core.log_dialog import LogViewerDialog
 from live_lyric_core.lyrics import LyricsResolver, PlaylistResolver
 from live_lyric_core.overlay import OverlayWindow, compute_fitted_font_size, resolve_available_font
 from live_lyric_core.settings_dialog import OverlaySettingsDialog
@@ -119,6 +121,66 @@ class TestConfigAndSecurity(unittest.TestCase):
             cfg2 = ConfigManager(path=path)
             self.assertFalse(cfg2.is_first_run)
 
+    def test_bridge_and_pause_flags_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            cfg = ConfigManager(path=path)
+            self.assertTrue(cfg.youtube_bridge_only)
+            self.assertFalse(cfg.detection_paused)
+            cfg.set_youtube_bridge_only(False)
+            cfg.set_detection_paused(True)
+
+            cfg2 = ConfigManager(path=path)
+            self.assertFalse(cfg2.youtube_bridge_only)
+            self.assertTrue(cfg2.detection_paused)
+
+
+class TestYouTubeBridge(unittest.TestCase):
+    def test_multi_tab_priority_interpolation_and_expiry(self):
+        bridge = YouTubeBridgeServer()
+        bridge.update_from_payload(
+            {
+                "tab_id": "tab_paused",
+                "url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                "title": "일시정지 영상",
+                "artist": "채널A",
+                "position": 50.0,
+                "duration": 300.0,
+                "is_playing": False,
+            },
+            now_mono=100.0,
+        )
+        bridge.update_from_payload(
+            {
+                "tab_id": "tab_playing",
+                "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                "title": "재생 중 노래",
+                "artist": "채널B",
+                "position": 10.0,
+                "duration": 200.0,
+                "is_playing": True,
+                "playback_rate": 1.0,
+            },
+            now_mono=100.0,
+        )
+
+        # 재생 중인 탭이 우선 선택되고 2.5초 경과분만큼 보간되어야 함
+        track = bridge.get_current_track(now_mono=102.5)
+        self.assertIsNotNone(track)
+        self.assertEqual(track.title, "재생 중 노래")
+        self.assertEqual(track.video_url, "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+        self.assertAlmostEqual(track.position, 12.5, places=2)
+
+        # 재생 탭 종료 시 남은 일시정지 탭으로 전환
+        bridge.update_from_payload({"tab_id": "tab_playing", "closed": True}, now_mono=103.0)
+        track2 = bridge.get_current_track(now_mono=103.0)
+        self.assertIsNotNone(track2)
+        self.assertEqual(track2.title, "일시정지 영상")
+        self.assertFalse(track2.is_playing)
+
+        # 만료 시간(12초) 초과 시 None 반환
+        self.assertIsNone(bridge.get_current_track(now_mono=120.0))
+
 
 class TestDiskCache(unittest.TestCase):
     def test_set_get_and_ttl_expiry(self):
@@ -177,6 +239,42 @@ class TestLyricsAndPlaylist(unittest.TestCase):
         self.assertEqual(cleaned, "터닝포인트뮤직 Playlist 일단 틀어봐 창밖이 뉴욕이니까 드라이브 팝송 야경플리")
         cleaned_fancy = PlaylistResolver.clean_search_query("주인장 𝐏𝐋𝐀𝐘𝐋𝐈𝐒𝐓 작업이고 뭐고 🎧🔥")
         self.assertEqual(cleaned_fancy, "주인장 PLAYLIST 작업이고 뭐고")
+
+    def test_direct_youtube_url_skips_search(self):
+        resolver = LyricsResolver()
+        pl = PlaylistResolver(resolver)
+        called_urls = []
+
+        class _FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                called_urls.append(url)
+                return {
+                    "duration": 600.0,
+                    "chapters": [
+                        {"title": "IU - Palette", "start_time": 0.0, "end_time": 217.0},
+                        {"title": "Crush - Beautiful", "start_time": 217.0, "end_time": 600.0},
+                    ],
+                }
+
+        with patch("live_lyric_core.lyrics.yt_dlp.YoutubeDL", _FakeYDL):
+            tracks = pl._fetch_chapters_sync(
+                "[Playlist] 테스트",
+                "채널",
+                600.0,
+                video_url="https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123",
+            )
+        self.assertEqual(called_urls, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+        self.assertEqual(len(tracks), 2)
+        self.assertEqual((tracks[0].artist, tracks[0].title), ("IU", "Palette"))
 
 
 class TestTranslatorAndSync(unittest.TestCase):
@@ -476,6 +574,18 @@ class TestOverlayAndSettingsUI(unittest.TestCase):
             self.assertFalse(win.scroll_canvas.has_content())
         finally:
             win.close()
+
+    def test_log_viewer_dialog_reads_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = os.path.join(tmp, "live_lyric.log")
+            with open(log_file, "w", encoding="utf-8") as f:
+                f.write("line1\nline2\n싱크 가사 없음\n")
+            dlg = LogViewerDialog(log_file)
+            try:
+                txt = dlg.editor.toPlainText()
+                self.assertIn("싱크 가사 없음", txt)
+            finally:
+                dlg.close()
 
 
 class TestRuntimeSafety(unittest.TestCase):

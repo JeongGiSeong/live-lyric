@@ -30,6 +30,11 @@ def get_app_data_dir() -> str:
         return fallback
 
 
+def get_log_file_path(log_dir: Optional[str] = None) -> str:
+    base = log_dir or get_app_data_dir()
+    return os.path.join(base, "live_lyric.log")
+
+
 def setup_logging(log_dir: Optional[str] = None) -> logging.Logger:
     """콘솔과 회전 파일 핸들러를 동시에 설정한다."""
     logger = logging.getLogger("live_lyric")
@@ -215,6 +220,8 @@ class ConfigManager:
         self.gemini_model: str = "gemini-3.1-flash-lite"
         self.song_offsets: dict[str, float] = {}
         self.overlay_style: dict = dict(DEFAULT_OVERLAY_STYLE)
+        self.youtube_bridge_only: bool = True
+        self.detection_paused: bool = False
         self.is_first_run: bool = False
         self.load()
 
@@ -287,6 +294,11 @@ class ConfigManager:
         style = data.get("overlay_style")
         if isinstance(style, dict):
             self.overlay_style = normalize_overlay_style(style)
+
+        if isinstance(data.get("youtube_bridge_only"), bool):
+            self.youtube_bridge_only = data["youtube_bridge_only"]
+        if isinstance(data.get("detection_paused"), bool):
+            self.detection_paused = data["detection_paused"]
         return needs_resave
 
     def load(self):
@@ -319,6 +331,8 @@ class ConfigManager:
             "gemini_model": self.gemini_model,
             "song_offsets": self.song_offsets,
             "overlay_style": self.overlay_style,
+            "youtube_bridge_only": self.youtube_bridge_only,
+            "detection_paused": self.detection_paused,
         }
         try:
             parent = os.path.dirname(os.path.abspath(self.path))
@@ -371,4 +385,12 @@ class ConfigManager:
 
     def reset_overlay_style(self):
         self.overlay_style = dict(DEFAULT_OVERLAY_STYLE)
+        self.save()
+
+    def set_youtube_bridge_only(self, enabled: bool):
+        self.youtube_bridge_only = bool(enabled)
+        self.save()
+
+    def set_detection_paused(self, paused: bool):
+        self.detection_paused = bool(paused)
         self.save()
