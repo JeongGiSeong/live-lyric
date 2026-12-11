@@ -282,8 +282,8 @@ class ScrollingLyricCanvas(QWidget):
     def preferred_heights(self) -> Tuple[int, int]:
         two_slot = max(36, int(round(self._cur_size * 2.30)))
         sub_sz = max(11, int(round(self._cur_size * 0.80)))
-        four_slot = max(58, int(round((self._cur_size + sub_sz) * 2.0)))
-        return max(180, int(round(two_slot * 3.95))), max(248, int(round(four_slot * 3.75)))
+        four_slot = max(64, int(round((self._cur_size + sub_sz) * 2.15)))
+        return max(180, int(round(two_slot * 3.95))), max(268, int(round(four_slot * 3.85)))
 
     def has_content(self) -> bool:
         return bool(self._items)
@@ -477,12 +477,12 @@ class ScrollingLyricCanvas(QWidget):
             if self._four_line and sub_txt.strip():
                 sub_alpha = int(round(alpha * 0.94))
                 sub_color = QColor(self._sub_color.red(), self._sub_color.green(), self._sub_color.blue(), sub_alpha)
-                offset = max(9.0, self._cur_size * scale * 0.68)
+                offset = max(11.0, self._cur_size * scale * 0.82)
                 self._draw_scaled_text(
-                    painter, main_txt, slot_y - offset * 0.82, self._cur_size, scale, main_color, self._outline_width, outline_alpha
+                    painter, main_txt, slot_y - offset * 0.86, self._cur_size, scale, main_color, self._outline_width, outline_alpha
                 )
                 self._draw_scaled_text(
-                    painter, sub_txt, slot_y + offset * 0.92, sub_max_pt, scale, sub_color, self._outline_width * 0.85, outline_alpha
+                    painter, sub_txt, slot_y + offset * 0.96, sub_max_pt, scale, sub_color, self._outline_width * 0.85, outline_alpha
                 )
             else:
                 self._draw_scaled_text(

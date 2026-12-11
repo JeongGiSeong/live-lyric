@@ -208,6 +208,136 @@ _USERSCRIPT_TEMPLATE = """// ==UserScript==
 """
 
 
+_INSTALL_PAGE_HTML = """<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live-Lyric 유튜브 연동 스크립트 설치</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0f141d;
+      color: #e6edf3;
+      font-family: "Noto Sans KR", "Malgun Gothic", "Segoe UI", sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 560px;
+      background: #161d2b;
+      border: 1px solid #283548;
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      color: #f8fafc;
+    }
+    .subtitle {
+      margin: 0 0 22px;
+      font-size: 14px;
+      color: #94a3b8;
+      line-height: 1.5;
+    }
+    .step {
+      background: #111723;
+      border: 1px solid #243043;
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+    }
+    .step-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0 0 8px;
+      color: #38bdf8;
+    }
+    .step p {
+      margin: 0 0 12px;
+      font-size: 13.5px;
+      color: #cbd5e1;
+      line-height: 1.55;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-block;
+      text-decoration: none;
+      padding: 9px 15px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      font-weight: 600;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn-primary {
+      background: #00b4e6;
+      color: #06131c;
+    }
+    .btn-primary:hover {
+      background: #38bdf8;
+    }
+    .btn-secondary {
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+    }
+    .btn-secondary:hover {
+      border-color: #38bdf8;
+      background: #273549;
+    }
+    .tip {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: #94a3b8;
+      line-height: 1.55;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>♪ Live-Lyric 유튜브 연동 설정</h1>
+    <p class="subtitle">
+      유튜브와 유튜브 뮤직 주소에서만 가사를 감지하고, 모음집(플리) 챕터를 더 정확하게 가져옵니다.
+    </p>
+
+    <section class="step">
+      <div class="step-title">1단계. 유저스크립트 확장 설치 (이미 있으면 건너뛰기)</div>
+      <p>사용 중인 브라우저에 Violentmonkey(또는 Tampermonkey)를 설치해 주세요.</p>
+      <div class="btn-row">
+        <a class="btn btn-secondary" href="https://addons.mozilla.org/firefox/addon/violentmonkey/" target="_blank" rel="noopener">Firefox용 Violentmonkey</a>
+        <a class="btn btn-secondary" href="https://chromewebstore.google.com/detail/violentmonkey/jinjaccalgkegednnccohejagnlnfdag" target="_blank" rel="noopener">Chrome / Edge용 Violentmonkey</a>
+      </div>
+    </section>
+
+    <section class="step">
+      <div class="step-title">2단계. 유튜브 연동 스크립트 원클릭 설치</div>
+      <p>아래 버튼을 누르면 Violentmonkey 설치 화면이 열립니다. <strong>설치 확인</strong>만 누르면 완료됩니다.</p>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="__SCRIPT_URL__">유튜브 연동 스크립트 설치</a>
+      </div>
+    </section>
+
+    <div class="tip">
+      • 설치 후 열려 있는 유튜브 탭을 한 번 새로고침(F5)해 주세요.<br />
+      • 트레이 메뉴에서 <strong>유튜브 연동만 감지</strong>를 켜면 다른 사이트 동영상은 완전히 무시됩니다.
+    </div>
+  </main>
+</body>
+</html>
+"""
+
+
 @dataclass
 class _TabState:
     tab_id: str
@@ -248,9 +378,16 @@ class YouTubeBridgeServer:
     def install_url(self) -> str:
         return f"http://{self.host}:{self.port}/live_lyric_youtube.user.js"
 
+    @property
+    def install_page_url(self) -> str:
+        return f"http://{self.host}:{self.port}/install"
+
     def get_userscript_code(self) -> str:
         endpoint = f"http://{self.host}:{self.port}/media"
         return _USERSCRIPT_TEMPLATE.replace("__ENDPOINT__", endpoint)
+
+    def get_install_page_html(self) -> str:
+        return _INSTALL_PAGE_HTML.replace("__SCRIPT_URL__", self.install_url)
 
     async def start(self) -> bool:
         if self._started:
@@ -259,6 +396,7 @@ class YouTubeBridgeServer:
             app = web.Application()
             app.router.add_route("OPTIONS", "/media", self._handle_options)
             app.router.add_get("/health", self._handle_health)
+            app.router.add_get("/install", self._handle_install_page)
             app.router.add_get("/live_lyric_youtube.user.js", self._handle_userscript)
             app.router.add_post("/media", self._handle_media)
 
@@ -291,6 +429,13 @@ class YouTubeBridgeServer:
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response({"ok": True}, headers=self.CORS_HEADERS)
+
+    async def _handle_install_page(self, _request: web.Request) -> web.Response:
+        return web.Response(
+            text=self.get_install_page_html(),
+            content_type="text/html",
+            charset="utf-8",
+        )
 
     async def _handle_userscript(self, _request: web.Request) -> web.Response:
         return web.Response(

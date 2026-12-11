@@ -188,6 +188,10 @@ class TestYouTubeBridge(unittest.TestCase):
         self.assertIn("// ==UserScript==", code)
         self.assertIn("http://127.0.0.1:27272/media", code)
         self.assertEqual(bridge.install_url, "http://127.0.0.1:27272/live_lyric_youtube.user.js")
+        self.assertEqual(bridge.install_page_url, "http://127.0.0.1:27272/install")
+        html = bridge.get_install_page_html()
+        self.assertIn("http://127.0.0.1:27272/live_lyric_youtube.user.js", html)
+        self.assertIn("Violentmonkey", html)
 
         # 일반 브라우저의 아티스트 없는 드라마/다시보기 영상은 무시
         self.assertTrue(is_browser_app("firefox.exe"))
@@ -612,6 +616,11 @@ class TestOverlayAndSettingsUI(unittest.TestCase):
             self.assertEqual(len(cancelled), 1)
             self.assertEqual(cancelled[0]["current_font_size"], DEFAULT_OVERLAY_STYLE["current_font_size"])
             self.assertEqual(cancelled[0]["display_style"], DEFAULT_OVERLAY_STYLE["display_style"])
+
+            # 원클릭 프리셋 적용 확인
+            dlg._preset_buttons["게임 고대비"].click()
+            self.assertEqual(previewed[-1]["current_color"], "#FFF066")
+            self.assertEqual(previewed[-1]["outline_width"], 5.5)
         finally:
             dlg.close()
 

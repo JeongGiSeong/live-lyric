@@ -22,6 +22,100 @@ from PyQt6.QtWidgets import (
 from .config import DEFAULT_OVERLAY_STYLE, normalize_overlay_style
 from .overlay import resolve_available_font
 
+STYLE_PRESETS = [
+    ("기본 시안", dict(DEFAULT_OVERLAY_STYLE)),
+    (
+        "심플 화이트",
+        {
+            **DEFAULT_OVERLAY_STYLE,
+            "display_style": "simple",
+            "current_color": "#FFFFFF",
+            "sub_color": "#E6EDF3",
+            "next_color": "#C8D1DC",
+            "outline_width": 3.5,
+            "bg_box_enabled": False,
+        },
+    ),
+    (
+        "게임 고대비",
+        {
+            **DEFAULT_OVERLAY_STYLE,
+            "display_style": "scroll",
+            "current_color": "#FFF066",
+            "sub_color": "#FFFFFF",
+            "next_color": "#E2E8F0",
+            "outline_width": 5.5,
+            "bg_box_enabled": False,
+        },
+    ),
+    (
+        "반투명 박스",
+        {
+            **DEFAULT_OVERLAY_STYLE,
+            "display_style": "scroll",
+            "current_color": "#FFFFFF",
+            "sub_color": "#B8E8FF",
+            "outline_width": 2.5,
+            "bg_box_enabled": True,
+            "bg_box_alpha": 155,
+        },
+    ),
+]
+
+_DARK_DIALOG_QSS = """
+QDialog {
+    background-color: #141923;
+    color: #E6EDF3;
+}
+QLabel {
+    color: #CBD5E1;
+}
+QComboBox, QSpinBox, QDoubleSpinBox {
+    background-color: #1E2634;
+    color: #F1F5F9;
+    border: 1px solid #303D52;
+    border-radius: 5px;
+    padding: 4px 8px;
+}
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 1px solid #00C8FF;
+}
+QComboBox QAbstractItemView {
+    background-color: #1E2634;
+    color: #F1F5F9;
+    selection-background-color: #0284C7;
+}
+QCheckBox {
+    color: #E2E8F0;
+    spacing: 6px;
+}
+QPushButton {
+    background-color: #1E293B;
+    color: #E2E8F0;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 5px 10px;
+}
+QPushButton:hover {
+    background-color: #273549;
+    border: 1px solid #00C8FF;
+}
+QPushButton:pressed {
+    background-color: #0F172A;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #253042;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #00C8FF;
+    width: 14px;
+    margin: -4px 0;
+    border-radius: 7px;
+}
+"""
+
 
 class OverlaySettingsDialog(QDialog):
     """오버레이 폰트 · 크기 · 색상 · 외곽선 · 배경 · 폭 실시간 커스터마이징 창."""
@@ -37,7 +131,8 @@ class OverlaySettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Live-Lyric 오버레이 설정")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(440)
+        self.setStyleSheet(_DARK_DIALOG_QSS)
 
         self._original_style = normalize_overlay_style(current_style)
         self._working_style = dict(self._original_style)
@@ -52,6 +147,21 @@ class OverlaySettingsDialog(QDialog):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
+        root.setSpacing(12)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_lbl = QLabel("빠른 프리셋")
+        preset_lbl.setStyleSheet("color: #94A3B8; font-weight: bold;")
+        preset_row.addWidget(preset_lbl)
+        self._preset_buttons: dict[str, QPushButton] = {}
+        for label, preset_style in STYLE_PRESETS:
+            btn = QPushButton(label)
+            btn.clicked.connect(lambda _checked=False, ps=preset_style: self._apply_preset(ps))
+            preset_row.addWidget(btn)
+            self._preset_buttons[label] = btn
+        root.addLayout(preset_row)
+
         form = QFormLayout()
         form.setSpacing(10)
 
@@ -219,6 +329,10 @@ class OverlaySettingsDialog(QDialog):
         self.nxt_alpha_val.setText(f"{int(self._working_style['next_alpha'] * 100 / 255)}%")
         self.bg_alpha_val.setText(f"{int(self._working_style['bg_box_alpha'] * 100 / 255)}%")
         self.bg_alpha_slider.setEnabled(self._working_style["bg_box_enabled"])
+        self._on_preview(dict(self._working_style))
+
+    def _apply_preset(self, preset_style: dict):
+        self._load_style_to_ui(preset_style)
         self._on_preview(dict(self._working_style))
 
     def _restore_defaults(self):

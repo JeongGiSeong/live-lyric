@@ -179,25 +179,44 @@ class LiveLyricApp:
             self.overlay.show_toast("Live-Lyric 실행 중 ♪ (이동: Ctrl+Alt+L)", duration_ms=2200)
 
     @staticmethod
-    def _create_tray_icon() -> QIcon:
+    def _create_tray_icon(paused: bool = False) -> QIcon:
         pix = QPixmap(64, 64)
         pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QColor(18, 24, 34, 240))
-        painter.setPen(QPen(QColor(0, 200, 255, 255), 3))
-        painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
+        if paused:
+            painter.setBrush(QColor(24, 28, 36, 230))
+            painter.setPen(QPen(QColor(130, 144, 166, 240), 3))
+            painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
+            painter.setBrush(QColor(170, 182, 200, 255))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(20, 18, 9, 28, 3, 3)
+            painter.drawRoundedRect(35, 18, 9, 28, 3, 3)
+        else:
+            painter.setBrush(QColor(18, 24, 34, 240))
+            painter.setPen(QPen(QColor(0, 200, 255, 255), 3))
+            painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
 
-        font = QFont("Malgun Gothic", 26)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.setPen(QColor(0, 215, 255, 255))
-        painter.drawText(QRect(0, 0, 64, 64), Qt.AlignmentFlag.AlignCenter, "♪")
+            font = QFont("Malgun Gothic", 26)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor(0, 215, 255, 255))
+            painter.drawText(QRect(0, 0, 64, 64), Qt.AlignmentFlag.AlignCenter, "♪")
         painter.end()
         return QIcon(pix)
 
+    def _update_tray_icon(self):
+        if not hasattr(self, "tray_icon"):
+            return
+        self.tray_icon.setIcon(self._icon_paused if self.config.detection_paused else self._icon_active)
+
     def _init_tray(self):
-        self.tray_icon = QSystemTrayIcon(self._create_tray_icon(), self.app)
+        self._icon_active = self._create_tray_icon(paused=False)
+        self._icon_paused = self._create_tray_icon(paused=True)
+        self.tray_icon = QSystemTrayIcon(
+            self._icon_paused if self.config.detection_paused else self._icon_active,
+            self.app,
+        )
         self.tray_icon.setToolTip("Live-Lyric 실시간 가사 오버레이")
 
         menu = QMenu()
@@ -205,6 +224,12 @@ class LiveLyricApp:
         self._act_status_header.setEnabled(False)
         menu.addAction(self._act_status_header)
         menu.addSeparator()
+
+        self._act_pause_detection = QAction("일시 중지", menu)
+        self._act_pause_detection.setCheckable(True)
+        self._act_pause_detection.setChecked(self.config.detection_paused)
+        self._act_pause_detection.triggered.connect(self._toggle_detection_paused)
+        menu.addAction(self._act_pause_detection)
 
         self._act_move = QAction("위치 이동 모드 (Ctrl+Alt+L)", menu)
         self._act_move.setCheckable(True)
@@ -216,31 +241,27 @@ class LiveLyricApp:
         self._act_hide.triggered.connect(self.overlay.toggle_visibility)
         menu.addAction(self._act_hide)
 
-        act_rec = QAction("현재 재생 곡 오디오 인식 (Ctrl+Alt+R)", menu)
-        act_rec.triggered.connect(self._request_manual_audio_recognition)
-        menu.addAction(act_rec)
-
-        self._act_pause_detection = QAction("일시 중지", menu)
-        self._act_pause_detection.setCheckable(True)
-        self._act_pause_detection.setChecked(self.config.detection_paused)
-        self._act_pause_detection.triggered.connect(self._toggle_detection_paused)
-        menu.addAction(self._act_pause_detection)
-
-        self._act_youtube_only = QAction("유튜브 연동만 감지", menu)
-        self._act_youtube_only.setCheckable(True)
-        self._act_youtube_only.setChecked(self.config.youtube_bridge_only)
-        self._act_youtube_only.triggered.connect(self._toggle_youtube_bridge_only)
-        menu.addAction(self._act_youtube_only)
-
-        act_install_script = QAction("유튜브 연동 스크립트 설치...", menu)
-        act_install_script.triggered.connect(self._open_userscript_install)
-        menu.addAction(act_install_script)
-
         act_settings = QAction("오버레이 스타일 설정...", menu)
         act_settings.triggered.connect(self._open_settings_dialog)
         menu.addAction(act_settings)
+        menu.addSeparator()
 
-        self._foreign_mode_menu = QMenu("외국어 표시 모드", menu)
+        # 서브메뉴 1: 유튜브 연동
+        youtube_menu = QMenu("유튜브 연동", menu)
+        self._act_youtube_only = QAction("유튜브 연동만 감지", youtube_menu)
+        self._act_youtube_only.setCheckable(True)
+        self._act_youtube_only.setChecked(self.config.youtube_bridge_only)
+        self._act_youtube_only.triggered.connect(self._toggle_youtube_bridge_only)
+        youtube_menu.addAction(self._act_youtube_only)
+
+        act_install_script = QAction("스크립트 설치 안내...", youtube_menu)
+        act_install_script.triggered.connect(self._open_userscript_install)
+        youtube_menu.addAction(act_install_script)
+        menu.addMenu(youtube_menu)
+
+        # 서브메뉴 2: 번역 · AI
+        ai_menu = QMenu("번역 · AI", menu)
+        self._foreign_mode_menu = QMenu("외국어 표시 모드", ai_menu)
         self._foreign_mode_group = QActionGroup(self._foreign_mode_menu)
         self._foreign_mode_group.setExclusive(True)
         self._foreign_mode_actions: dict[str, QAction] = {}
@@ -252,32 +273,40 @@ class LiveLyricApp:
             self._foreign_mode_group.addAction(act)
             self._foreign_mode_menu.addAction(act)
             self._foreign_mode_actions[mode_id] = act
-        menu.addMenu(self._foreign_mode_menu)
-        menu.addSeparator()
+        ai_menu.addMenu(self._foreign_mode_menu)
 
-        self._act_gemini_key = QAction("Gemini API 키 설정...", menu)
+        self._act_gemini_key = QAction("Gemini API 키 설정...", ai_menu)
         self._act_gemini_key.triggered.connect(self._prompt_gemini_api_key)
-        menu.addAction(self._act_gemini_key)
+        ai_menu.addAction(self._act_gemini_key)
 
-        self._gemini_model_menu = QMenu("Gemini 번역 모델", menu)
+        self._gemini_model_menu = QMenu("Gemini 번역 모델", ai_menu)
         self._gemini_model_group = QActionGroup(self._gemini_model_menu)
         self._gemini_model_group.setExclusive(True)
         self._custom_gemini_models: List[Tuple[str, str]] = list(self.GEMINI_PRESET_MODELS)
         self._rebuild_gemini_model_menu()
-        menu.addMenu(self._gemini_model_menu)
-        menu.addSeparator()
+        ai_menu.addMenu(self._gemini_model_menu)
+        menu.addMenu(ai_menu)
 
-        act_reset_sync = QAction("현재 곡 싱크 오프셋 초기화", menu)
+        # 서브메뉴 3: 도구 · 초기화
+        tools_menu = QMenu("도구 · 초기화", menu)
+        act_rec = QAction("현재 재생 곡 오디오 인식 (Ctrl+Alt+R)", tools_menu)
+        act_rec.triggered.connect(self._request_manual_audio_recognition)
+        tools_menu.addAction(act_rec)
+        tools_menu.addSeparator()
+
+        act_reset_sync = QAction("현재 곡 싱크 오프셋 초기화", tools_menu)
         act_reset_sync.triggered.connect(self._reset_current_sync)
-        menu.addAction(act_reset_sync)
+        tools_menu.addAction(act_reset_sync)
 
-        act_reset_pos = QAction("오버레이 위치 초기화", menu)
+        act_reset_pos = QAction("오버레이 위치 초기화", tools_menu)
         act_reset_pos.triggered.connect(self._reset_overlay_position)
-        menu.addAction(act_reset_pos)
+        tools_menu.addAction(act_reset_pos)
+        tools_menu.addSeparator()
 
-        act_logs = QAction("실시간 로그 보기...", menu)
+        act_logs = QAction("실시간 로그 보기...", tools_menu)
         act_logs.triggered.connect(self._open_log_dialog)
-        menu.addAction(act_logs)
+        tools_menu.addAction(act_logs)
+        menu.addMenu(tools_menu)
         menu.addSeparator()
 
         act_quit = QAction("종료 (Ctrl+Alt+Q)", menu)
@@ -586,6 +615,7 @@ class LiveLyricApp:
     def _toggle_detection_paused(self):
         paused = not self.config.detection_paused
         self.config.set_detection_paused(paused)
+        self._update_tray_icon()
         if paused:
             self._reset_active_track_state()
             self.overlay.show_toast("일시 중지됨")
@@ -594,12 +624,12 @@ class LiveLyricApp:
             self.overlay.show_toast("일시 중지 해제됨")
 
     def _open_userscript_install(self):
-        url = self.bridge.install_url
+        url = self.bridge.install_page_url
         try:
             webbrowser.open(url)
-            self.overlay.show_toast("브라우저에서 스크립트 설치 페이지를 열었습니다", duration_ms=3000)
+            self.overlay.show_toast("브라우저에서 스크립트 설치 안내를 열었습니다", duration_ms=3000)
         except Exception:
-            self.overlay.show_toast(f"설치 주소: {url}", duration_ms=4000)
+            self.overlay.show_toast(f"설치 안내 주소: {url}", duration_ms=4000)
 
     async def _get_active_track(self) -> Optional[TrackInfo]:
         bridge_track = self.bridge.get_current_track()
@@ -845,6 +875,7 @@ class LiveLyricApp:
             self._logger.info("  -> 싱크 가사 로드 완료 (%d줄)", len(lyrics))
             disp_artist = f"{track.artist} - " if track.artist else ""
             self._update_tray_tooltip(f"{disp_artist}{track.title}")
+            self.overlay.show_toast(f"♪ {disp_artist}{track.title}", duration_ms=2500)
         else:
             self._logger.info("  -> 1·2단계 가사 매칭 실패: 재생 중이면 3단계 오디오 인식 자동 시작")
             self._audio_fallback_active = True
@@ -865,6 +896,7 @@ class LiveLyricApp:
         if lyrics:
             self._logger.info("    -> 싱크 가사 로드 완료 (%d줄)", len(lyrics))
             self._update_tray_tooltip(f"[트랙 {idx + 1}/{len(self._chapters)}] {disp_artist}{chap.title} ({len(lyrics)}줄)")
+            self.overlay.show_toast(f"♪ {disp_artist}{chap.title}", duration_ms=2500)
         else:
             self._logger.info("    -> 싱크 가사 없음")
             self._update_tray_tooltip(f"[트랙 {idx + 1}/{len(self._chapters)}] {disp_artist}{chap.title} (가사 없음)")
