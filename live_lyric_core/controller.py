@@ -60,6 +60,7 @@ class SingleInstanceLock:
 
 
 class LiveLyricApp:
+    MANUAL_URL = "https://github.com/JeongGiSeong/live-lyric#readme"
     LONG_VIDEO_THRESHOLD = 480.0
     FALLBACK_PLAYLIST_MIN_DURATION = 240.0
     AUDIO_RETRY_COOLDOWN = 25.0
@@ -307,6 +308,10 @@ class LiveLyricApp:
         act_logs = QAction("실시간 로그 보기...", tools_menu)
         act_logs.triggered.connect(self._open_log_dialog)
         tools_menu.addAction(act_logs)
+
+        act_manual = QAction("사용 설명서 열기...", tools_menu)
+        act_manual.triggered.connect(self._open_user_manual)
+        tools_menu.addAction(act_manual)
         menu.addMenu(tools_menu)
         menu.addSeparator()
 
@@ -631,6 +636,13 @@ class LiveLyricApp:
             self.overlay.show_toast("브라우저에서 스크립트 설치 안내를 열었습니다", duration_ms=3000)
         except Exception:
             self.overlay.show_toast(f"설치 안내 주소: {url}", duration_ms=4000)
+
+    def _open_user_manual(self):
+        try:
+            webbrowser.open(self.MANUAL_URL)
+            self.overlay.show_toast("브라우저에서 사용 설명서를 열었습니다", duration_ms=2500)
+        except Exception:
+            self.overlay.show_toast(f"사용 설명서: {self.MANUAL_URL}", duration_ms=4000)
 
     async def _get_active_track(self) -> Optional[TrackInfo]:
         bridge_track = self.bridge.get_current_track()
